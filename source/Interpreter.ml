@@ -106,7 +106,7 @@ let rec substitute_params (params : string list) (args : expression list)
   | Unique | Reverse | Explode | Implode | Any | All | Recurse | Recurse_down
   | To_entries | From_entries | Nan | Is_nan | Not | Ascii_upcase
   | Ascii_downcase | Trim | Ltrim | Rtrim | Head | Tail | Length
-  | Utf8bytelength | Min | Max | To_number | Tonumber | To_string | Tostring
+  | Utf8bytelength | Min | Max | To_number | To_string
   | Env | Break | Paths | Halt | Iterator | Combinations | Fun _ | Literal _
   | Variable _ | Key _ | Test _ | Match _ | Scan _ | Capture _ | Env_var _ ->
       expr
@@ -1377,9 +1377,9 @@ let rec interp ~ctx expression json : unit =
   | Floor -> yield (floor ~ctx json)
   | Sqrt -> yield (sqrt ~ctx json)
   | To_number -> yield (to_number ~ctx ~deprecated:false json)
-  | Tonumber -> yield (to_number ~ctx ~deprecated:true json)
+  
   | To_string -> yield (to_string ~ctx ~deprecated:false json)
-  | Tostring -> yield (to_string ~ctx ~deprecated:true json)
+  
   | Min -> yield (min ~ctx json)
   | Max -> yield (max ~ctx json)
   | Flatten None -> yield (flatten ~ctx max_int json)

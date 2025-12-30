@@ -5,7 +5,6 @@ val parse :
 val run :
   ?debug:bool ->
   ?colorize:bool ->
-  ?verbose:bool ->
   ?raw:bool ->
   ?summarize:bool ->
   string ->

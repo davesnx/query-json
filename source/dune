@@ -2,7 +2,17 @@
  (name Core)
  (wrapped false)
  (public_name query-json.core)
- (libraries menhirLib json sedlex str unix ansi)
+ (libraries
+  menhirLib
+  json
+  sedlex
+  str
+  unix
+  matrix.ansi
+  mosaic.tea
+  mosaic.syntax
+  mosaic.ui
+  mosaic_mlx)
  (preprocess
   (pps ppx_deriving.show sedlex.ppx))
  (instrumentation
