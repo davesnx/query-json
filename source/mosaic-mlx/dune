@@ -1,0 +1,10 @@
+(library
+ (name mosaic_mlx)
+ (public_name query-json.mosaic-mlx)
+ (modules Mosaic_mlx)
+ (libraries mosaic.tea mosaic.syntax mosaic.ui))
+
+(executable
+ (name Test_mosaic_mlx)
+ (modules Test_mosaic_mlx)
+ (libraries mosaic_mlx))
