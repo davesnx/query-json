@@ -1,5 +1,7 @@
 type applicable_to = String | Array | Object | Number | Bool | Nil | Any
 
+val applicable_to_string : applicable_to -> string
+
 type arity =
   | No_args
   | One_arg of string

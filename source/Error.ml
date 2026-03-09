@@ -78,9 +78,10 @@ let format ~colorize err =
   in
   parts := [ header ];
 
-  (match err.location with
+  ( match err.location with
   | Some loc -> parts := !parts @ [ format_location ~colorize loc ]
-  | None -> ());
+  | None -> ()
+  );
 
   let has_context = List.length err.contexts > 0 || err.suggestion <> None in
   if has_context then parts := !parts @ [ "" ];
@@ -89,9 +90,10 @@ let format ~colorize err =
     (fun ctx -> parts := !parts @ [ format_context ~colorize ctx ])
     err.contexts;
 
-  (match err.suggestion with
+  ( match err.suggestion with
   | Some s -> parts := !parts @ [ Printf.sprintf "  %s %s" (t.cyan "hint:") s ]
-  | None -> ());
+  | None -> ()
+  );
 
   String.concat "\n" !parts
 
