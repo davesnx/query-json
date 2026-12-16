@@ -452,6 +452,18 @@ let reduce =
       {|44|};
     test {|reduce empty as $x (0; . + $x)|} {|null|} {|0|};
     test {|reduce .[] as $x (10; . + $x)|} {|[]|} {|10|};
+    test {|reduce .[] as $x ([9]; . + [$x, $x])|} {|[1,2]|}
+      {|[ 9, 1, 1, 2, 2 ]|};
+    test {|reduce .[] as $x ([]; . + [length])|} {|[7,7,7]|} {|[ 0, 1, 2 ]|};
+    test {|reduce .[] as $x ("a"; . + $x)|} {|["b","c"]|} {|"abc"|};
+    test
+      {|[range(50000)] | reduce .[] as $x ([]; . + [$x]) | [length, .[0], .[49999]]|}
+      {|null|} {|[ 50000, 0, 49999 ]|};
+    test {|[range(50000)] | map([.]) | add | [length, .[0], .[49999]]|} {|null|}
+      {|[ 50000, 0, 49999 ]|};
+    test
+      {|[range(20000)] | map({(to_string): ., last: .}) | add | [length, .["0"], .last, (keys | .[1])]|}
+      {|null|} {|[ 20001, 0, 19999, "last" ]|};
   ]
 
 let foreach =
@@ -943,6 +955,20 @@ let regex_scan =
 let path =
   [
     test {|path(.foo)|} {|{"foo": 1}|} {|[ "foo" ]|};
+    test {|[path(.[] | .a)]|} {|[{"a":1},{"a":1}]|}
+      {|[ [ 0, "a" ], [ 1, "a" ] ]|};
+    test {|.[].a |= . + 1|} {|[{"a":1},{"a":1}]|} {|[ { "a": 2 }, { "a": 2 } ]|};
+    test {|.a[].b |= . + 1|} {|{"a":[{"b":1},{"b":1}]}|}
+      {|{ "a": [ { "b": 2 }, { "b": 2 } ] }|};
+    test {|(.[] | select(.a == 1)) |= 9|} {|[{"a":1},{"a":2},{"a":1}]|}
+      {|[ 9, { "a": 2 }, 9 ]|};
+    test {|(.[].a, .[].a) |= . + 1|} {|[{"a":1},{"a":1}]|}
+      {|[ { "a": 3 }, { "a": 3 } ]|};
+    test {|nth(2; infinite)|} {|null|} {|2|};
+    test {|[range(50000)] | .[] |= . + 1 | [length, .[0], .[49999]]|} {|null|}
+      {|[ 50000, 1, 50000 ]|};
+    test {|[range(50000)] | (. - .[1:]), index([49998, 49999])|} {|null|}
+      "[ 0 ]\n49998";
     test {|paths|} {|{"a": {"b": 1}}|} "[ \"a\" ]\n[ \"a\", \"b\" ]";
     test {|[paths]|} {|[1,[],{"a":2}]|} {|[ [ 0 ], [ 1 ], [ 2 ], [ 2, "a" ] ]|};
     test {|[paths(type == "number")]|} {|[1,[],{"a":2}]|}
@@ -966,6 +992,73 @@ let delpaths =
 let del =
   [
     test {|delete(.foo)|} {|{"foo": 1, "bar": 2}|} {|{ "bar": 2 }|};
+    test {|delete(.a.b)|} {|{"a":{"b":1,"c":2}}|} {|{ "a": { "c": 2 } }|};
+    test {|delete(.[].a)|} {|[{"a":1,"b":2},{"b":3}]|}
+      {|[ { "b": 2 }, { "b": 3 } ]|};
+    test {|delete(.[] | select(. > 1))|} {|[1,2,3]|} {|[ 1 ]|};
+    test {|delete(.[-1])|} {|[1,2,3]|} {|[ 1, 2 ]|};
+    test {|delete(.[-1])|} {|[]|} {|[]|};
+    test {|delete_paths([[0],[1]])|} {|[1,2,3]|} {|[ 3 ]|};
+    test {|.a.b = 5|} {|{"a":{"b":1}}|} {|{ "a": { "b": 5 } }|};
+    test {|.a.b = 5|} {|{}|} {|{ "a": { "b": 5 } }|};
+    test {|.a[].b = 5|} {|{"a":[{"b":1},{"c":2}]}|}
+      {|{ "a": [ { "b": 5 }, { "c": 2, "b": 5 } ] }|};
+    test {|(.[] | select(.a == 1)).b = 0|} {|[{"a":1},{"a":2}]|}
+      {|[ { "a": 1, "b": 0 }, { "a": 2 } ]|};
+    test {|.[3] = 1|} {|[0]|} {|[ 0, null, null, 1 ]|};
+    test {|.z |= empty|} {|{"a":1}|} {|{ "a": 1 }|};
+    test {|reduce range(2) as $i (.; .[$i] = 0)|} {|[5,6]|} {|[ 0, 0 ]|};
+    test {|(keys | .[0]) as $i | delete(.[$i])|} {|[5,6]|} {|[ 6 ]|};
+    test {|(keys | .[0]) as $i | .[$i] |= . + 1|} {|[5,6]|} {|[ 6, 6 ]|};
+    test {|delete(.[] | select(.a == 1)?)|} {|[1,{"a":1}]|} {|[ 1 ]|};
+    test {|(.[] | .a)? = 1|} {|[{"a":0},3]|} {|[ { "a": 1 }, 3 ]|};
+    test {|(.[] | .a)? |= 1|} {|[{"a":0},3]|} {|[ { "a": 1 }, 3 ]|};
+    test {|delete(empty)|} {|[1]|} {|[ 1 ]|};
+    test {|delete(first(.[]))|} {|[1,2,3]|} {|[ 2, 3 ]|};
+    test {|(if .a then .b else .c end) = 1|} {|{"a":1,"b":2}|}
+      {|{ "a": 1, "b": 1 }|};
+    test {|fn f(g): g; f(.b) = 5|} {|{"a":1}|} {|{ "a": 1, "b": 5 }|};
+    test {|(recurse | select(type == "number")) = 0|} {|{"a":[1,{"b":2}]}|}
+      {|{ "a": [ 0, { "b": 0 } ] }|};
+    test {|(descend | select(type == "number")) |= . + 1|} {|{"a":[1,{"b":2}]}|}
+      {|{ "a": [ 2, { "b": 3 } ] }|};
+    test {|[range(3) as $i | get_path([$i])]|} {|[7,8,9]|} {|[ 7, 8, 9 ]|};
+    test {|[path(fn f: .a; f)], ((fn f: .a; f) |= 5)|} {|{"a":1}|}
+      "[ [ \"a\" ] ]\n{ \"a\": 5 }";
+    test {|(if true then (.a, .z) else . end) |= 5|} {|{"a":1}|} {|{ "a": 5 }|};
+    test {|first(recurse_down) = 0|} {|[1,[2]]|} {|[ 0, [ 2 ] ]|};
+    test {|.i as $i | .a[$i] = 5|} {|{"i":1.0,"a":[1,2]}|}
+      {|{ "i": 1.0, "a": [ 1, 5 ] }|};
+    test {|.[-1] |= . + 1|} {|[1,2,3]|} {|[ 1, 2, 4 ]|};
+    test {|delete(.[-1])|} {|null|} {|null|};
+    test {|get_path([99999999999999999999999])|} {|[1]|} {|null|};
+    test {|(.a, ., .a) |= (if .a? then .a else . end)|} {|{"a":{"a":{"a":1}}}|}
+      {|{ "a": 1 }|};
+    test
+      {|[range(20000) | {a: ., b: .}] | (.[].b, .[].a) |= . + 1 | [length, .[0], .[19999]]|}
+      {|null|} {|[ 20000, { "a": 1, "b": 1 }, { "a": 20000, "b": 20000 } ]|};
+    test {|delete(.[9223372036854775807])|} {|[1,2]|} {|[ 1, 2 ]|};
+    test {|try (nan as $i | .[$i] = 9) catch .kind|} {|[1,2]|}
+      {|"type_mismatch"|};
+    test {|try (.[1e30] = 9) catch .kind|} {|[1,2]|} {|"invalid_argument"|};
+    test {|(.[-5])? = 1|} {|[1,2]|} {|[ 1, 2 ]|};
+    test {|delete(.[] | nulls)|} {|[1,null]|} {|[ 1 ]|};
+    test {|delete(last(.[] | select(. < 3)))|} {|[1,2,3]|} {|[ 1, 3 ]|};
+    test {|get_path(["x", "y"]) = 3|} {|{"a":1}|}
+      {|{ "a": 1, "x": { "y": 3 } }|};
+    test {|first(infinite as $i | .[$i]) = 1|} {|[5,6]|} {|[ 1, 6 ]|};
+    test {|[] | (range(50000) as $i | .[$i]) = 0 | length|} {|null|} {|50000|};
+    test {|set_path(["a", null, "b"]; 9)|} {|{"a":{"b":1}}|}
+      {|{ "a": { "b": 9 } }|};
+    test {|try (.[1000000000] = 1) catch .kind|} {|[0]|} {|"invalid_argument"|};
+    test {|try delete(.[0:2]) catch .kind|} {|[1,2,3]|} {|"invalid_argument"|};
+    test {|try (.a.b = 1) catch .kind|} {|{"a":1}|} {|"type_mismatch"|};
+    test {|[range(50000) as $i | .[$i]] | [length, .[49999]]|}
+      (Json.to_string (`List (List.init 50000 (fun i -> `Int i))))
+      {|[ 50000, 49999 ]|};
+    test {|delete(.[] | select(. < 49999))|}
+      (Json.to_string (`List (List.init 50000 (fun i -> `Int i))))
+      {|[ 49999 ]|};
     test {|delete(.[0])|} {|[1,2,3]|} {|[ 2, 3 ]|};
     test {|delete(.foo)|} {|{"foo": 42, "bar": 9001, "baz": 42}|}
       {|{ "bar": 9001, "baz": 42 }|};

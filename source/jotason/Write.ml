@@ -906,7 +906,7 @@ module Pretty = struct
       write_json_plain buf ~indent:1 json
 
   let to_string_colored ~colorize ~summarize json =
-    let buf = Buffer.create 4096 in
+    let buf = Buffer.create 256 in
     to_buffer_colored buf ~colorize ~summarize json;
     Buffer.contents buf
 

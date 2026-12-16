@@ -480,6 +480,7 @@ and parse_remaining_indices stream acc =
       List.rev acc
 
 and parse_index_number stream =
+  let index number = Option.value ~default:0 (Json.to_int_opt number) in
   match (peek stream : Lexer.token) with
   | SUB -> (
       advance stream;
@@ -489,13 +490,13 @@ and parse_index_number stream =
           -number
       | INT64 number ->
           advance stream;
-          Int64.to_int (Int64.neg number)
+          index (`Int64 (Int64.neg number))
       | BIG_INT number ->
           advance stream;
-          Z.to_int (Z.neg number)
+          index (`Big_int (Z.neg number))
       | DECIMAL number ->
           advance stream;
-          int_of_float (-.Float.of_string number)
+          index (`Float (-.Float.of_string number))
       | _ ->
           error stream "expected number after '-'"
     )
@@ -504,13 +505,13 @@ and parse_index_number stream =
       number
   | INT64 number ->
       advance stream;
-      Int64.to_int number
+      index (`Int64 number)
   | BIG_INT number ->
       advance stream;
-      Z.to_int number
+      index (`Big_int number)
   | DECIMAL number ->
       advance stream;
-      int_of_float (Float.of_string number)
+      index (`Float (Float.of_string number))
   | _ ->
       error stream "expected index number"
 
