@@ -10,6 +10,7 @@ type source = {
   mutable eof : bool;
   ic : in_channel option;
   st : lexer_state;
+  keys : string array;
 }
 
 let refill s =
@@ -400,27 +401,49 @@ let rec ident_end s k =
   else
     k
 
+let rec sub_equal buf off k i n =
+  i = n
+  || Bytes.unsafe_get buf (off + i) = String.unsafe_get k i
+     && sub_equal buf off k (i + 1) n
+
+let shared_key s pos n =
+  if n = 0 || n > 32 then
+    Bytes.sub_string s.buf pos n
+  else
+    let first = Char.code (Bytes.unsafe_get s.buf pos) in
+    let mid = Char.code (Bytes.unsafe_get s.buf (pos + (n / 2))) in
+    let last = Char.code (Bytes.unsafe_get s.buf (pos + n - 1)) in
+    let h = ((((((n * 31) + first) * 31) + mid) * 31) + last) land 255 in
+    let k = Array.unsafe_get s.keys h in
+    if String.length k = n && sub_equal s.buf pos k 0 n then
+      k
+    else
+      let k = Bytes.sub_string s.buf pos n in
+      Array.unsafe_set s.keys h k;
+      k
+
 let read_key s =
   s.mark <- s.pos;
   if not (more s) then eof_error s;
   match peek s 0 with
   | '"' ->
       s.pos <- s.pos + 1;
-      read_string s
+      let i = scan_string s.buf s.pos s.len in
+      if i < s.len && Bytes.unsafe_get s.buf i = '"' then (
+        let r = shared_key s s.pos (i - s.pos) in
+        s.pos <- i + 1;
+        r
+      ) else
+        read_string s
   | 'a' .. 'z' | 'A' .. 'Z' | '_' ->
       let k = ident_end s 1 in
-      let r = Bytes.sub_string s.buf s.pos k in
+      let r = shared_key s s.pos k in
       s.pos <- s.pos + k;
       r
   | _ ->
       long_error s "Expected string or identifier but found" 1
 
 let no_field = ("", Skip)
-
-let rec sub_equal buf off k i n =
-  i = n
-  || Bytes.unsafe_get buf (off + i) = String.unsafe_get k i
-     && sub_equal buf off k (i + 1) n
 
 let rec find_field buf off n = function
   | [] ->
@@ -728,6 +751,7 @@ let make ?buf ?fname ?lnum ic bytes len =
     eof = false;
     ic;
     st = init_lexer ?buf ?fname ?lnum ();
+    keys = Array.make 256 "";
   }
 
 let string_source ?buf ?fname ?lnum str =
