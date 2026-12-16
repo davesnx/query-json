@@ -411,6 +411,23 @@ let parse_duplicate_keys () =
   check_parse "duplicate keys" Fixtures.duplicate_keys_json
     Fixtures.duplicate_keys_value ()
 
+let parse_similar_keys () =
+  let long = String.make 33 'k' in
+  check_parse "similar keys stay distinct"
+    (Printf.sprintf
+       {|[{"abcd":1,"axcd":2},{"abcd":3,"axcd":4},{"":5,"%s":6},{axcd:7,"ab\u0063d":8}]|}
+       long
+    )
+    (`List
+       [
+         `Assoc [ ("abcd", `Int 1); ("axcd", `Int 2) ];
+         `Assoc [ ("abcd", `Int 3); ("axcd", `Int 4) ];
+         `Assoc [ ("", `Int 5); (long, `Int 6) ];
+         `Assoc [ ("axcd", `Int 7); ("abcd", `Int 8) ];
+       ]
+    )
+    ()
+
 let parse_whitespace () =
   check_parse "extra whitespace" Fixtures.whitespace_json
     Fixtures.whitespace_value ()
@@ -567,6 +584,7 @@ let single_json =
     ("parse_key_with_unicode", `Quick, parse_key_with_unicode);
     ("parse_empty_key", `Quick, parse_empty_key);
     ("parse_duplicate_keys", `Quick, parse_duplicate_keys);
+    ("parse_similar_keys", `Quick, parse_similar_keys);
     ("parse_whitespace", `Quick, parse_whitespace);
     ("parse_newlines", `Quick, parse_newlines);
     ("parse_tabs", `Quick, parse_tabs);

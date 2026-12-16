@@ -287,3 +287,38 @@ let combine (first : t) (second : t) : t =
       (`Assoc (a @ b) : t)
   | _, _ ->
       raise (Invalid_argument "Expected two objects, check inputs")
+
+let to_int_opt (json : t) =
+  let of_float f =
+    if Float.is_nan f then
+      None
+    else if f >= Float.of_int Int.max_int then
+      Some Int.max_int
+    else if f <= Float.of_int Int.min_int then
+      Some Int.min_int
+    else
+      Some (Float.to_int f)
+  in
+  let of_z z =
+    if Z.fits_int z then
+      Some (Z.to_int z)
+    else if Z.sign z < 0 then
+      Some Int.min_int
+    else
+      Some Int.max_int
+  in
+  match json with
+  | `Int n ->
+      Some n
+  | `Int64 n ->
+      of_z (Z.of_int64 n)
+  | `Big_int z ->
+      of_z z
+  | `Decimal { scale = 0; coeff; _ } ->
+      of_z coeff
+  | `Decimal d ->
+      of_float (Decimal.to_float d)
+  | `Float f ->
+      of_float f
+  | _ ->
+      None

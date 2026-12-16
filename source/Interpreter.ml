@@ -195,6 +195,11 @@ type _ Effect.t +=
   | Halt : int -> unit Effect.t
   | User_error : Json.t -> unit Effect.t
 
+type pending = {
+  mutable below : Json.t list list;
+  mutable updated : Json.t option;
+}
+
 type fn_definition = { params : string list; body : expression }
 
 type ctx = {
@@ -429,6 +434,35 @@ module Literal_str = struct
     in
     loop 0 []
 end
+
+let exact_pow10 =
+  Array.init 23 (fun i -> Float.of_string ("1e" ^ Int.to_string i))
+
+let rec value_hash (json : Json.t) =
+  match json with
+  | `Decimal { coeff; scale; _ }
+    when scale >= 0 && scale <= 22 && Z.numbits coeff <= 53 ->
+      Hashtbl.hash (Z.to_float coeff /. exact_pow10.(scale))
+  | `List l ->
+      List.fold_left (fun h x -> (h * 31) + value_hash x) 1 l
+  | `Assoc kvs ->
+      List.fold_left
+        (fun h (k, v) -> h + (Hashtbl.hash k * 31 lxor value_hash v))
+        2 kvs
+  | _ -> (
+      match Json.to_float json with
+      | Some f ->
+          Hashtbl.hash f
+      | None ->
+          Hashtbl.hash json
+    )
+
+module Equal_tbl = Hashtbl.Make (struct
+  type t = Json.t
+
+  let equal = Json.equal
+  let hash = value_hash
+end)
 
 module Operators = struct
   let not (json : Json.t) =
@@ -675,7 +709,15 @@ module Operators = struct
     | `Float l, `Big_int r ->
         `Float (l -. Z.to_float r)
     | `List l, `List r ->
-        let in_r x = List.exists (fun y -> Json.equal x y) r in
+        let in_r =
+          if List.compare_length_with r merge_threshold > 0 then (
+            let tbl = Equal_tbl.create (List.length r) in
+            List.iter (fun y -> Equal_tbl.replace tbl y ()) r;
+            Equal_tbl.mem tbl
+          ) else
+            fun x ->
+          List.exists (Json.equal x) r
+        in
         `List (List.filter (fun x -> Stdlib.not (in_r x)) l)
     | _ ->
         fail_invalid_type ~ctx "-" left
@@ -831,6 +873,100 @@ module Operators = struct
         apply_float_operation ~ctx "%" mod_float left right
 end
 
+module Accumulator = struct
+  type entry = { key : string; mutable value : Json.t }
+
+  type fields = {
+    mutable entries : entry list;
+    by_key : (string, entry) Hashtbl.t;
+  }
+
+  type t =
+    | Value of Json.t
+    | Reversed_items of Json.t list
+    | Text of Buffer.t
+    | Fields of fields
+
+  let append fields pairs =
+    List.iter
+      (fun (key, value) ->
+        let entry = { key; value } in
+        fields.entries <- entry :: fields.entries;
+        Hashtbl.add fields.by_key key entry
+      )
+      pairs
+
+  let merge fields pairs =
+    let known, fresh =
+      List.partition (fun (key, _) -> Hashtbl.mem fields.by_key key) pairs
+    in
+    List.iter
+      (fun (key, value) ->
+        List.iter
+          (fun entry -> entry.value <- value)
+          (Hashtbl.find_all fields.by_key key)
+      )
+      (List.rev known);
+    append fields fresh
+
+  let value : t -> Json.t = function
+    | Value json ->
+        json
+    | Reversed_items items ->
+        `List (List.rev items)
+    | Text buf ->
+        `String (Buffer.contents buf)
+    | Fields { entries; _ } ->
+        `Assoc (List.rev_map (fun { key; value } -> (key, value)) entries)
+
+  let add ~ctx acc (right : Json.t) =
+    match (acc, right) with
+    | Reversed_items items, `List l ->
+        Reversed_items (List.rev_append l items)
+    | Value (`List items), `List l ->
+        Reversed_items (List.rev_append l (List.rev items))
+    | Text buf, `String s ->
+        Buffer.add_string buf s;
+        acc
+    | Value (`String l), `String r ->
+        let buf = Buffer.create (2 * (String.length l + String.length r)) in
+        Buffer.add_string buf l;
+        Buffer.add_string buf r;
+        Text buf
+    | Fields fields, `Assoc pairs ->
+        merge fields pairs;
+        acc
+    | Value (`Assoc entries), `Assoc pairs
+      when List.compare_length_with entries Operators.merge_threshold > 0 ->
+        let fields = { entries = []; by_key = Hashtbl.create 256 } in
+        append fields entries;
+        merge fields pairs;
+        Fields fields
+    | _ ->
+        Value (Operators.add ~ctx (value acc) right)
+
+  let sum ~ctx first rest = value (List.fold_left (add ~ctx) (Value first) rest)
+end
+
+let rec ignores_input = function
+  | Literal _ | Variable _ | List None ->
+      true
+  | Pipe (e, _) | List (Some e) ->
+      ignores_input e
+  | Operation (a, _, b) ->
+      ignores_input a && ignores_input b
+  | Object pairs ->
+      List.for_all
+        (function
+          | key, Some value ->
+              ignores_input key && ignores_input value
+          | _, None ->
+              false
+          )
+        pairs
+  | _ ->
+      false
+
 module Search = struct
   let string_first haystack needle =
     if needle = "" then
@@ -864,55 +1000,38 @@ module Search = struct
       in
       search 0 []
 
-  let sublist_matches_at haystack sublist idx =
-    let sublen = List.length sublist in
-    let haylen = List.length haystack in
-    if idx + sublen > haylen then
-      false
-    else
-      let slice =
-        List.filteri (fun i _ -> i >= idx && i < idx + sublen) haystack
+  let rec starts_with sublist haystack =
+    match (sublist, haystack) with
+    | [], _ ->
+        true
+    | x :: xs, y :: ys ->
+        Json.equal x y && starts_with xs ys
+    | _ :: _, [] ->
+        false
+
+  let sublist_positions haystack sublist =
+    let rec search idx haystack () =
+      let rest () =
+        match haystack with [] -> Seq.Nil | _ :: tl -> search (idx + 1) tl ()
       in
-      List.length slice = sublen && List.for_all2 Json.equal slice sublist
+      if starts_with sublist haystack then
+        Seq.Cons (idx, rest)
+      else
+        rest ()
+    in
+    search 0 haystack
 
   let sublist_first haystack sublist =
-    let sublen = List.length sublist in
-    let haylen = List.length haystack in
-    let rec search idx =
-      if idx + sublen > haylen then
-        None
-      else if sublist_matches_at haystack sublist idx then
-        Some idx
-      else
-        search (idx + 1)
-    in
-    search 0
+    Option.map fst (Seq.uncons (sublist_positions haystack sublist))
 
   let sublist_last haystack sublist =
-    let sublen = List.length sublist in
-    let haylen = List.length haystack in
-    let rec search idx last =
-      if idx + sublen > haylen then
-        last
-      else if sublist_matches_at haystack sublist idx then
-        search (idx + 1) (Some idx)
-      else
-        search (idx + 1) last
-    in
-    search 0 None
+    Seq.fold_left
+      (fun _ idx -> Some idx)
+      None
+      (sublist_positions haystack sublist)
 
   let sublist_all haystack sublist =
-    let sublen = List.length sublist in
-    let haylen = List.length haystack in
-    let rec search idx acc =
-      if idx + sublen > haylen then
-        List.rev acc
-      else if sublist_matches_at haystack sublist idx then
-        search (idx + 1) (idx :: acc)
-      else
-        search (idx + 1) acc
-    in
-    search 0 []
+    List.of_seq (sublist_positions haystack sublist)
 
   let element_first haystack needle =
     let rec search idx = function
@@ -957,6 +1076,56 @@ module Search = struct
     search 0 [] haystack
 end
 
+module Indexed = struct
+  type view = { items : Json.t list; mutable elements : Json.t array option }
+
+  let min_length = 64
+  let recent = Array.make 4 { items = []; elements = None }
+  let next = ref 0
+
+  let elements items =
+    if List.compare_length_with items min_length < 0 then
+      None
+    else
+      match Array.find_opt (fun view -> view.items == items) recent with
+      | Some { elements = Some _ as elements; _ } ->
+          elements
+      | Some view ->
+          view.elements <- Some (Array.of_list items);
+          view.elements
+      | None ->
+          recent.(!next) <- { items; elements = None };
+          next := (!next + 1) mod Array.length recent;
+          None
+
+  let nth_opt items idx =
+    match elements items with
+    | Some elements ->
+        let idx =
+          if idx < 0 then
+            idx + Array.length elements
+          else
+            idx
+        in
+        if idx >= 0 && idx < Array.length elements then
+          Some elements.(idx)
+        else
+          None
+    | None ->
+        let idx =
+          if idx < 0 then
+            idx + List.length items
+          else
+            idx
+        in
+        if idx < 0 then
+          None
+        else
+          List.nth_opt items idx
+end
+
+let json_to_int_opt = Json.to_int_opt
+
 let rec get_path value components =
   match components with
   | [] ->
@@ -973,118 +1142,20 @@ let rec get_path value components =
       | _ ->
           `Null
     )
-  | `Int idx :: rest -> (
-      match value with
-      | `List items ->
-          if idx >= 0 && idx < List.length items then
-            get_path (List.nth items idx) rest
-          else
-            `Null
-      | _ ->
-          `Null
-    )
-  | `Int64 idx :: rest -> (
-      let idx = Int64.to_int idx in
-      match value with
-      | `List items ->
-          if idx >= 0 && idx < List.length items then
-            get_path (List.nth items idx) rest
-          else
-            `Null
-      | _ ->
-          `Null
-    )
-  | `Big_int idx :: rest -> (
-      let idx = Z.to_int idx in
-      match value with
-      | `List items ->
-          if idx >= 0 && idx < List.length items then
-            get_path (List.nth items idx) rest
-          else
-            `Null
+  | ((`Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _) as num) :: rest
+    -> (
+      match (value, json_to_int_opt num) with
+      | `List items, Some idx when idx >= 0 ->
+          Option.fold ~none:`Null
+            ~some:(fun v -> get_path v rest)
+            (Indexed.nth_opt items idx)
       | _ ->
           `Null
     )
   | _ :: rest ->
       get_path value rest
 
-let rec set_path value path_components new_value =
-  match path_components with
-  | [] ->
-      new_value
-  | `String key :: rest -> (
-      match value with
-      | `Assoc fields ->
-          let updated =
-            List.map
-              (fun (k, v) ->
-                if k = key then
-                  (k, set_path v rest new_value)
-                else
-                  (k, v)
-              )
-              fields
-          in
-          let exists = List.mem_assoc key fields in
-          if exists then
-            `Assoc updated
-          else
-            `Assoc (fields @ [ (key, set_path `Null rest new_value) ])
-      | `Null ->
-          `Assoc [ (key, set_path `Null rest new_value) ]
-      | _ ->
-          value
-    )
-  | ((`Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _) as num) :: rest
-    -> (
-      let idx =
-        match num with
-        | `Int i ->
-            i
-        | `Int64 i ->
-            Int64.to_int i
-        | `Big_int z ->
-            Z.to_int z
-        | `Float f ->
-            Float.to_int f
-        | `Decimal (d : Json.decimal) ->
-            if d.scale = 0 then
-              Z.to_int d.coeff
-            else
-              Float.to_int (Json.Decimal.to_float d)
-        | _ ->
-            0
-      in
-      match value with
-      | `List items ->
-          let rec update_list i = function
-            | [] ->
-                if i = idx then
-                  [ set_path `Null rest new_value ]
-                else
-                  []
-            | x :: xs ->
-                if i = idx then
-                  set_path x rest new_value :: xs
-                else
-                  x :: update_list (i + 1) xs
-          in
-          `List (update_list 0 items)
-      | `Null ->
-          let arr =
-            List.init (idx + 1) (fun i ->
-                if i = idx then
-                  set_path `Null rest new_value
-                else
-                  `Null
-            )
-          in
-          `List arr
-      | _ ->
-          value
-    )
-  | _ :: rest ->
-      set_path value rest new_value
+let max_padded_index = 10_000_000
 
 let keys ~ctx (json : Json.t) =
   match json with
@@ -1726,28 +1797,6 @@ let sort ~ctx (json : Json.t) =
   | _ ->
       fail_invalid_type ~ctx "sort" json
 
-let exact_pow10 =
-  Array.init 23 (fun i -> Float.of_string ("1e" ^ Int.to_string i))
-
-let rec value_hash (json : Json.t) =
-  match json with
-  | `Decimal { coeff; scale; _ }
-    when scale >= 0 && scale <= 22 && Z.numbits coeff <= 53 ->
-      Hashtbl.hash (Z.to_float coeff /. exact_pow10.(scale))
-  | `List l ->
-      List.fold_left (fun h x -> (h * 31) + value_hash x) 1 l
-  | `Assoc kvs ->
-      List.fold_left
-        (fun h (k, v) -> h + (Hashtbl.hash k * 31 lxor value_hash v))
-        2 kvs
-  | _ -> (
-      match Json.to_float json with
-      | Some f ->
-          Hashtbl.hash f
-      | None ->
-          Hashtbl.hash json
-    )
-
 module Json_tbl = Hashtbl.Make (struct
   type t = int * Json.t
 
@@ -1932,35 +1981,30 @@ let transpose ~ctx (json : Json.t) =
           "transpose requires an array of arrays"
       else
         let max_len = List.fold_left Int.max 0 lengths in
-        let get_column i =
-          List.map
-            (fun row ->
-              match row with
-              | `List l when i < List.length l ->
-                  List.nth l i
-              | _ ->
-                  `Null
-            )
-            rows
+        let rec columns n rows acc =
+          if n = 0 then
+            List.rev acc
+          else
+            let column = List.map (function x :: _ -> x | [] -> `Null) rows in
+            let rest = List.map (function _ :: tl -> tl | [] -> []) rows in
+            columns (n - 1) rest (`List column :: acc)
         in
-        let transposed = List.init max_len (fun i -> `List (get_column i)) in
-        `List transposed
+        let rows = List.map (function `List l -> l | _ -> []) rows in
+        `List (columns max_len rows [])
   | _ ->
       fail_invalid_type ~ctx "transpose" json
 
 let recurse_down json =
-  let rec descend acc current =
+  let rec descend current acc =
     match current with
     | `List items ->
-        let new_items = List.concat_map (fun item -> descend [] item) items in
-        new_items @ (current :: acc)
+        List.fold_right descend items (current :: acc)
     | `Assoc fields ->
-        let new_values = List.concat_map (fun (_, v) -> descend [] v) fields in
-        new_values @ (current :: acc)
+        List.fold_right (fun (_, v) acc -> descend v acc) fields (current :: acc)
     | other ->
         other :: acc
   in
-  descend [] json
+  descend json []
 
 let descend_breadth_first json =
   let queue = Queue.create () in
@@ -2234,19 +2278,14 @@ let rec index ~ctx (indices : int list) (json : Json.t) =
       iterator ~ctx json
   | [ value ] -> (
       match json with
-      | `List list ->
-          let len = List.length list in
-          let actual_index =
-            if value < 0 then
-              len + value
-            else
-              value
-          in
-          if actual_index >= 0 && actual_index < len then
-            yield (List.nth list actual_index)
-          else
-            Runtime_error.index_out_of_bounds ~index:value ~length:len
-              ~value:json
+      | `List list -> (
+          match Indexed.nth_opt list value with
+          | Some v ->
+              yield v
+          | None ->
+              Runtime_error.index_out_of_bounds ~index:value
+                ~length:(List.length list) ~value:json
+        )
       | `Null ->
           Runtime_error.null_index ~op:("[" ^ Int.to_string value ^ "]")
       | _ ->
@@ -2408,7 +2447,9 @@ let rec interp ~ctx expression json : unit =
   | Fn (_, _, _) ->
       yield json
   | Apply (fname, args) ->
-      call_function ~ctx fname args json
+      call_function ~ctx fname args json ~run:(fun ctx body ->
+          interp ~ctx body json
+      )
 
 and interp_fn0 ~ctx f json =
   match f with
@@ -2865,44 +2906,10 @@ and dynamic_access ~ctx expr json =
           | None ->
               yield `Null
         )
-      | `List items, `Int idx ->
-          let len = List.length items in
-          let actual_idx =
-            if idx < 0 then
-              len + idx
-            else
-              idx
-          in
-          if actual_idx >= 0 && actual_idx < len then
-            yield (List.nth items actual_idx)
-          else
-            yield `Null
-      | `List items, `Int64 idx ->
-          let idx = Int64.to_int idx in
-          let len = List.length items in
-          let actual_idx =
-            if idx < 0 then
-              len + idx
-            else
-              idx
-          in
-          if actual_idx >= 0 && actual_idx < len then
-            yield (List.nth items actual_idx)
-          else
-            yield `Null
-      | `List items, `Float f ->
-          let idx = Float.to_int f in
-          let len = List.length items in
-          let actual_idx =
-            if idx < 0 then
-              len + idx
-            else
-              idx
-          in
-          if actual_idx >= 0 && actual_idx < len then
-            yield (List.nth items actual_idx)
-          else
-            yield `Null
+      | `List items, (`Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _) ->
+          Option.bind (json_to_int_opt key_or_idx) (Indexed.nth_opt items)
+          |> Option.value ~default:`Null
+          |> yield
       | `Null, _ ->
           yield `Null
       | _ ->
@@ -2911,47 +2918,199 @@ and dynamic_access ~ctx expr json =
             ~found:(Json.type_of json ^ " with " ^ Json.type_of key_or_idx)
   )
 
-and update ~ctx path_expr transform json =
-  let paths = collect ~ctx (Fn1 (With_expr (Path, path_expr))) json in
-  let paths =
-    if paths = [] then
-      let rec extract_static_paths expr =
-        match expr with
-        | Identity ->
-            [ [] ]
-        | Key k ->
-            [ [ `String k ] ]
-        | Pipe (Identity, right) ->
-            extract_static_paths right
-        | Pipe (Key k, right) ->
-            List.map (fun p -> `String k :: p) (extract_static_paths right)
-        | Comma (left, right) ->
-            extract_static_paths left @ extract_static_paths right
-        | _ ->
-            []
-      in
-      List.map (fun p -> `List p) (extract_static_paths path_expr)
-    else
-      paths
+and update_paths transform value paths =
+  let rec split before = function
+    | [] :: after ->
+        (List.rev before, Some after)
+    | path :: paths ->
+        split (path :: before) paths
+    | [] ->
+        (List.rev before, None)
   in
-  let result = ref json in
-  List.iter
-    (fun path_json ->
-      match path_json with
-      | `List path_components -> (
-          let current_value = get_path !result path_components in
-          let new_values = collect ~ctx transform current_value in
-          match new_values with
-          | new_value :: _ ->
-              result := set_path !result path_components new_value
-          | [] ->
-              ()
+  let before, after = split [] paths in
+  let value = update_below transform value before in
+  match after with
+  | None ->
+      value
+  | Some after ->
+      let value = match transform value with v :: _ -> v | [] -> value in
+      update_paths transform value after
+
+and update_below transform value paths =
+  let group normalise =
+    match paths with
+    | [ key :: rest ] -> (
+        let key = normalise key in
+        let child = { below = [ rest ]; updated = None } in
+        ( [ (key, child) ],
+          fun k ->
+            match (k, key) with
+            | `String k, `String key when String.equal k key ->
+                Some child
+            | `Int k, `Int key when Int.equal k key ->
+                Some child
+            | _ ->
+                None
         )
-      | _ ->
-          ()
+      )
+    | _ ->
+        let by_key = Hashtbl.create 16 in
+        let add = function
+          | [] ->
+              None
+          | key :: rest -> (
+              let key = normalise key in
+              match Hashtbl.find_opt by_key key with
+              | Some child ->
+                  child.below <- rest :: child.below;
+                  None
+              | None ->
+                  let child = { below = [ rest ]; updated = None } in
+                  Hashtbl.add by_key key child;
+                  Some (key, child)
+            )
+        in
+        let children = List.filter_map add paths in
+        (children, Hashtbl.find_opt by_key)
+  in
+  let update_child find key value =
+    match find key with
+    | None ->
+        value
+    | Some { updated = Some updated; _ } ->
+        updated
+    | Some child ->
+        let updated = update_paths transform value (List.rev child.below) in
+        child.updated <- Some updated;
+        updated
+  in
+  let added children =
+    List.filter_map
+      (fun (key, child) ->
+        if Option.is_some child.updated then
+          None
+        else
+          let changed = ref false in
+          let transform value =
+            let values = transform value in
+            if values <> [] then changed := true;
+            values
+          in
+          let value = update_paths transform `Null (List.rev child.below) in
+          if !changed then
+            Some (key, value)
+          else
+            None
+      )
+      children
+  in
+  match (paths, value) with
+  | [], _ ->
+      value
+  | _, `List items -> (
+      let length = List.length items in
+      let normalise key =
+        match json_to_int_opt key with
+        | Some i when i < 0 && i + length >= 0 ->
+            `Int (i + length)
+        | Some i ->
+            `Int i
+        | None ->
+            key
+      in
+      let children, find = group normalise in
+      let items = List.mapi (fun i v -> update_child find (`Int i) v) items in
+      let added =
+        List.filter_map
+          (function `Int i, v when i >= length -> Some (i, v) | _ -> None)
+          (added children)
+      in
+      match List.fold_left (fun last (i, _) -> Int.max last i) (-1) added with
+      | -1 ->
+          `List items
+      | last when last > max_padded_index ->
+          Runtime_error.invalid_argument ~fn:"index"
+            ~expected:
+              ("an index up to "
+              ^ Int.to_string max_padded_index
+              ^ " when adding to an array"
+              )
+            ~found:(Int.to_string last)
+      | last ->
+          let added = List.to_seq added |> Hashtbl.of_seq in
+          let item i =
+            Option.value ~default:`Null (Hashtbl.find_opt added (length + i))
+          in
+          `List (items @ List.init (last - length + 1) item)
     )
-    paths;
-  yield !result
+  | _, `Assoc fields ->
+      let children, find = group Fun.id in
+      let fields =
+        List.map
+          (fun ((k, v) as field) ->
+            let updated = update_child find (`String k) v in
+            if updated == v then
+              field
+            else
+              (k, updated)
+          )
+          fields
+      in
+      let added =
+        List.filter_map
+          (function `String k, v -> Some (k, v) | _ -> None)
+          (added children)
+      in
+      `Assoc (fields @ added)
+  | (`String _ :: _) :: _, `Null -> (
+      match update_below transform (`Assoc []) paths with
+      | `Assoc [] ->
+          `Null
+      | value ->
+          value
+    )
+  | ((`Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _) :: _) :: _, `Null
+    -> (
+      match update_below transform (`List []) paths with
+      | `List [] ->
+          `Null
+      | value ->
+          value
+    )
+  | _ ->
+      List.iter (fun _ -> ignore (transform `Null)) paths;
+      value
+
+and set_path value path new_value =
+  let is_key = function
+    | `String _ | `Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _ ->
+        true
+    | _ ->
+        false
+  in
+  update_paths (fun _ -> [ new_value ]) value [ List.filter is_key path ]
+
+and update ~ctx path_expr transform json =
+  let rec static_paths = function
+    | Identity ->
+        [ [] ]
+    | Key k ->
+        [ [ `String k ] ]
+    | Pipe (Identity, right) ->
+        static_paths right
+    | Pipe (Key k, right) ->
+        List.map (fun p -> `String k :: p) (static_paths right)
+    | Comma (left, right) ->
+        static_paths left @ static_paths right
+    | _ ->
+        []
+  in
+  let transform = collect ~ctx transform in
+  match located ~missing:`Skip ~ctx path_expr json with
+  | [] ->
+      yield (update_paths transform json (static_paths path_expr))
+  | paths ->
+      yield (update_paths transform json (List.map fst paths))
 
 and range_expr ~ctx from_expr upto_expr step_expr json =
   let to_int_list results =
@@ -3401,122 +3560,238 @@ and all_with_generator ~ctx gen cond json =
   in
   check gen_results
 
-and path_of ~ctx expr json =
-  let rec extract_paths current_path expression value =
-    match expression with
-    | Identity ->
-        [ current_path ]
-    | Key key -> (
-        match value with
-        | `Assoc fields ->
-            if List.mem_assoc key fields then
-              [ current_path @ [ `String key ] ]
-            else
-              []
-        | _ ->
-            []
+and locate ~missing ~ctx expr value emit =
+  let creates = match missing with `Assign | `Delete -> true | _ -> false in
+  let cannot_follow value =
+    match missing with
+    | `Assign | `Delete ->
+        Runtime_error.type_mismatch ~value
+          "Cannot follow this path in the input"
+    | `Skip ->
+        ()
+    | `Read ->
+        ignore (collect ~ctx expr value)
+  in
+  let child value emit key =
+    let key = match json_to_int_opt key with Some i -> `Int i | None -> key in
+    let found = function
+      | Some v ->
+          emit [ key ] v
+      | None when creates ->
+          emit [ key ] `Null
+      | None ->
+          cannot_follow value
+    in
+    match (value, key) with
+    | `Assoc fields, `String k ->
+        found (List.assoc_opt k fields)
+    | `Null, `String _ when creates ->
+        found None
+    | (`Null | `List _), `Int i -> (
+        let items = match value with `List items -> items | _ -> [] in
+        match (Indexed.nth_opt items i, missing) with
+        | None, `Assign when i < 0 ->
+            Runtime_error.type_mismatch ~value
+              ("Cannot assign to index " ^ Int.to_string i
+             ^ ", before the start of the array"
+              )
+        | None, `Skip when value <> `Null ->
+            emit [ key ] `Null
+        | Some v, (`Assign | `Delete | `Read) when i < 0 ->
+            emit [ `Int (i + List.length items) ] v
+        | v, _ ->
+            found v
       )
-    | Index indices when indices = [] -> (
-        match value with
-        | `List l ->
-            List.mapi (fun i _ -> current_path @ [ `Int i ]) l
-        | `Assoc fields ->
-            List.map (fun (k, _) -> current_path @ [ `String k ]) fields
-        | _ ->
-            []
-      )
-    | Index indices ->
-        List.concat_map
-          (fun idx ->
-            match value with
-            | `List _ ->
-                [ current_path @ [ `Int idx ] ]
-            | _ ->
-                []
-          )
-          indices
-    | Dynamic_access expr ->
-        let keys_or_indices = collect ~ctx expr value in
-        List.concat_map
-          (fun key_or_idx ->
-            match (value, key_or_idx) with
-            | `Assoc fields, `String key ->
-                if List.mem_assoc key fields then
-                  [ current_path @ [ `String key ] ]
-                else
-                  []
-            | `List _, `Int idx ->
-                [ current_path @ [ `Int idx ] ]
-            | `List _, `Float f ->
-                [ current_path @ [ `Int (Float.to_int f) ] ]
-            | _ ->
-                []
-          )
-          keys_or_indices
-    | Pipe (left, right) ->
-        let selected_values = collect ~ctx left value in
-        List.concat_map
-          (fun selected ->
-            match extract_path_for_value value selected with
-            | Some left_path ->
-                extract_paths (current_path @ left_path) right selected
-            | None ->
-                []
-          )
-          selected_values
-    | Comma (left, right) ->
-        extract_paths current_path left value
-        @ extract_paths current_path right value
     | _ ->
-        []
-  and extract_path_for_value parent child =
-    if parent = child then
-      Some []
-    else
-      match (parent, child) with
-      | `Assoc fields, _ ->
-          List.find_map
-            (fun (key, v) ->
-              if v = child then
-                Some [ `String key ]
-              else
-                None
-            )
-            fields
-      | `List items, _ ->
-          List.find_mapi
-            (fun i v ->
-              if v = child then
-                Some [ `Int i ]
-              else
-                None
-            )
-            items
+        cannot_follow value
+  in
+  let each expr then_ = on_yield (fun () -> interp ~ctx expr value) ~then_ in
+  match expr with
+  | Identity ->
+      emit [] value
+  | Key k ->
+      child value emit (`String k)
+  | Index [] -> (
+      match value with
+      | `List items ->
+          List.iteri (fun i v -> emit [ `Int i ] v) items
+      | `Assoc fields ->
+          List.iter (fun (k, v) -> emit [ `String k ] v) fields
       | _ ->
-          None
-  in
-  let paths = extract_paths [] expr json in
-  let path_jsons : Json.t list =
-    List.map
-      (fun path ->
-        `List
-          (List.map
-             (function
-               | `String s ->
-                   `String s
-               | `Int i ->
-                   `Int i
-               | `Int64 i ->
-                   `Int64 i
-               | _ ->
-                   `Null
-               )
-             path
+          cannot_follow value
+    )
+  | Index indices ->
+      List.iter (fun i -> child value emit (`Int i)) indices
+  | Dynamic_access e ->
+      each e (child value emit)
+  | Fn0 First ->
+      child value emit (`Int 0)
+  | Fn0 Last ->
+      child value emit (`Int (-1))
+  | Fn1 (With_expr (Last_expr, e)) ->
+      let last = ref None in
+      locate ~missing ~ctx e value (fun path v -> last := Some (path, v));
+      Option.iter (fun (path, v) -> emit path v) !last
+  | Fn1 (With_expr (Getpath, e)) ->
+      let rec follow path v = function
+        | [] ->
+            emit path v
+        | key :: rest ->
+            child v (fun below v -> follow (path @ below) v rest) key
+      in
+      each e (function
+        | `List keys ->
+            follow [] value keys
+        | _ ->
+            cannot_follow value
+        )
+  | Fn0 Empty ->
+      ()
+  | Fn0 (Recurse | Recurse_down) ->
+      let rec visit path v =
+        let () =
+          match v with
+          | `List items ->
+              List.iteri (fun i v -> visit (path @ [ `Int i ]) v) items
+          | `Assoc fields ->
+              List.iter (fun (k, v) -> visit (path @ [ `String k ]) v) fields
+          | _ ->
+              ()
+        in
+        emit path v
+      in
+      visit [] value
+  | Fn0 Descend ->
+      ([], value) :: all_paths value
+      |> List.stable_sort (fun (a, _) (b, _) -> List.compare_lengths a b)
+      |> List.iter (fun (path, v) -> emit path v)
+  | Fn1 (With_expr (Select, _))
+  | Fn0
+      ( Numbers
+      | Strings
+      | Objects
+      | Arrays
+      | Booleans
+      | Nulls
+      | Iterables
+      | Scalars
+      | Values ) ->
+      each expr (emit [])
+  | Fn1 (With_expr (First_expr, e)) -> (
+      let exception First of Json.t list * Json.t in
+      match
+        locate ~missing ~ctx e value (fun path v ->
+            raise_notrace (First (path, v))
+        )
+      with
+      | () ->
+          ()
+      | exception First (path, v) ->
+          emit path v
+    )
+  | Optional e ->
+      let located = ref [] in
+      let () =
+        match
+          locate ~missing ~ctx e value (fun path v ->
+              located := (path, v) :: !located
           )
+        with
+        | () ->
+            ()
+        | effect Runtime_error.Fail err, _ -> (
+            match Runtime_error.when_caught err with
+            | Propagate ->
+                Effect.perform (Runtime_error.Fail err)
+            | Yield_null | Yield_nothing ->
+                ()
+          )
+      in
+      List.iter (fun (path, v) -> emit path v) (List.rev !located)
+  | Comma (left, right) ->
+      locate ~missing ~ctx left value emit;
+      locate ~missing ~ctx right value emit
+  | Pipe (Fn (name, params, body), right) ->
+      let ctx = { ctx with fns = (name, { params; body }) :: ctx.fns } in
+      locate ~missing ~ctx right value emit
+  | Pipe (left, right) ->
+      let left_missing =
+        match missing with `Skip -> `Read | missing -> missing
+      in
+      locate ~missing:left_missing ~ctx left value (fun path v ->
+          locate ~missing ~ctx right v (fun rest v -> emit (path @ rest) v)
       )
-      paths
-  in
-  yield_many path_jsons
+  | If_then_else (cond, if_branch, else_branch) ->
+      each cond (fun cond ->
+          let branch =
+            match cond with
+            | `Bool false | `Null ->
+                else_branch
+            | _ ->
+                if_branch
+          in
+          locate ~missing ~ctx branch value emit
+      )
+  | As (bound, pat, body) ->
+      each bound (fun elem ->
+          let ctx = { ctx with env = bind_pattern pat elem ctx.env } in
+          locate ~missing ~ctx body value emit
+      )
+  | Apply (fname, args) ->
+      call_function ~ctx fname args value ~run:(fun ctx body ->
+          locate ~missing ~ctx body value emit
+      )
+  | _ -> (
+      match missing with
+      | `Assign | `Delete ->
+          Runtime_error.invalid_argument ~fn:"path"
+            ~expected:"a path such as .a, .[0] or .[] | select(f)"
+            ~found:"an expression that cannot be used as a path"
+      | `Skip ->
+          ()
+      | `Read ->
+          collect ~ctx expr value
+          |> List.iter (fun v ->
+              Option.iter (fun path -> emit path v) (path_of_value value v)
+          )
+    )
+
+and path_of_value parent value =
+  if parent = value then
+    Some []
+  else
+    match parent with
+    | `Assoc fields ->
+        List.find_map
+          (fun (k, v) ->
+            if v = value then
+              Some [ `String k ]
+            else
+              None
+          )
+          fields
+    | `List items ->
+        List.find_mapi
+          (fun i v ->
+            if v = value then
+              Some [ `Int i ]
+            else
+              None
+          )
+          items
+    | _ ->
+        None
+
+and located ~missing ~ctx expr value =
+  let located = ref [] in
+  locate ~missing ~ctx expr value (fun path v ->
+      located := (path, v) :: !located
+  );
+  List.rev !located
+
+and path_of ~ctx expr json =
+  located ~missing:`Skip ~ctx expr json
+  |> List.iter (fun (path, _) -> yield (`List path))
 
 and bind_pattern (pat : Ast.binding_pattern) (value : Json.t)
     (env : (string * Json.t) list) : (string * Json.t) list =
@@ -3526,18 +3801,18 @@ and bind_pattern (pat : Ast.binding_pattern) (value : Json.t)
   | Pat_array pats -> (
       match value with
       | `List items ->
-          List.fold_left
-            (fun env (i, pat) ->
-              let v =
-                if i < List.length items then
-                  List.nth items i
-                else
-                  `Null
-              in
-              bind_pattern pat v env
-            )
-            env
-            (List.mapi (fun i p -> (i, p)) pats)
+          let env, _ =
+            List.fold_left
+              (fun (env, items) pat ->
+                match items with
+                | v :: rest ->
+                    (bind_pattern pat v env, rest)
+                | [] ->
+                    (bind_pattern pat `Null env, [])
+              )
+              (env, items) pats
+          in
+          env
       | _ ->
           env
     )
@@ -3558,8 +3833,25 @@ and bind_pattern (pat : Ast.binding_pattern) (value : Json.t)
 
 and reduce ~ctx generator pat init_expr update_expr json =
   let init_values = collect ~ctx init_expr json in
-  match init_values with
-  | [ init_val ] ->
+  match (init_values, update_expr) with
+  | [ init_val ], Operation (Identity, Add, added) when ignores_input added ->
+      let acc = ref (Accumulator.Value init_val) in
+      on_yield
+        (fun () -> interp ~ctx generator json)
+        ~then_:(fun elem ->
+          let env = bind_pattern pat elem ctx.env in
+          match collect ~ctx:{ ctx with env } added `Null with
+          | [ right ] ->
+              acc := Accumulator.add ~ctx !acc right
+          | values ->
+              let left = Accumulator.value !acc in
+              List.iter (fun v -> ignore (Operators.add ~ctx left v)) values;
+              Runtime_error.invalid_argument ~fn:"reduce"
+                ~expected:"single value from update expression"
+                ~found:"multiple values"
+        );
+      yield (Accumulator.value !acc)
+  | [ init_val ], _ ->
       let acc = ref init_val in
       on_yield
         (fun () -> interp ~ctx generator json)
@@ -3652,7 +3944,7 @@ and if_then_else ~ctx cond if_branch else_branch json =
           interp ~ctx if_branch json
       )
 
-and call_function ~ctx fname args json =
+and call_function ~ctx fname args json ~run =
   match List.assoc_opt fname ctx.fns with
   | None ->
       Runtime_error.undefined_function ~name:fname
@@ -3696,7 +3988,7 @@ and call_function ~ctx fname args json =
             value_params value_args
         in
         let new_ctx = { ctx with env = value_bindings @ ctx.env } in
-        interp ~ctx:new_ctx new_body json
+        run new_ctx new_body
 
 and starts_with ~ctx expr json =
   collect ~ctx expr json
@@ -3988,10 +4280,7 @@ and add_array ~ctx json =
   | `List [] ->
       yield `Null
   | `List (first :: rest) ->
-      let sum =
-        List.fold_left (fun acc el -> Operators.add ~ctx acc el) first rest
-      in
-      yield sum
+      yield (Accumulator.sum ~ctx first rest)
   | _ ->
       fail_invalid_type ~ctx "add" json
 
@@ -4000,8 +4289,7 @@ and add_expr ~ctx expr json =
   | [] ->
       yield `Null
   | first :: rest ->
-      let sum = List.fold_left (Operators.add ~ctx) first rest in
-      yield sum
+      yield (Accumulator.sum ~ctx first rest)
 
 and to_uppercase ~ctx json =
   match json with
@@ -4109,12 +4397,21 @@ and nth ~ctx n_expr expr json =
   in
   match n_opt with
   | Some n ->
-      let results = collect ~ctx expr json in
-      let len = List.length results in
-      if n >= 0 && n < len then
-        yield (List.nth results n)
-      else
-        Runtime_error.index_out_of_bounds ~index:n ~length:len ~value:json
+      let count = ref 0 in
+      let () =
+        match interp ~ctx expr json with
+        | () ->
+            Runtime_error.index_out_of_bounds ~index:n ~length:!count
+              ~value:json
+        | effect Yield v, k ->
+            if !count = n then
+              yield v
+            else (
+              incr count;
+              Effect.Deep.continue k ()
+            )
+      in
+      ()
   | None ->
       fail_invalid_type ~ctx "nth: first argument must be a number" json
 
@@ -4132,18 +4429,14 @@ and nth_array ~ctx n_expr json =
         None
   in
   match (n_opt, json) with
-  | Some n, `List items ->
-      let len = List.length items in
-      let actual_n =
-        if n < 0 then
-          len + n
-        else
-          n
-      in
-      if actual_n >= 0 && actual_n < len then
-        yield (List.nth items actual_n)
-      else
-        Runtime_error.index_out_of_bounds ~index:n ~length:len ~value:json
+  | Some n, `List items -> (
+      match Indexed.nth_opt items n with
+      | Some v ->
+          yield v
+      | None ->
+          Runtime_error.index_out_of_bounds ~index:n ~length:(List.length items)
+            ~value:json
+    )
   | Some _, _ ->
       fail_invalid_type ~ctx "nth" json
   | None, _ ->
@@ -4257,23 +4550,6 @@ and json_to_float_opt = function
       Some (Z.to_float z)
   | `Decimal (d : Json.decimal) ->
       Some (Json.Decimal.to_float d)
-  | _ ->
-      None
-
-and json_to_int_opt = function
-  | `Int n ->
-      Some n
-  | `Int64 n ->
-      Some (Int64.to_int n)
-  | `Big_int z ->
-      Some (Z.to_int z)
-  | `Decimal (d : Json.decimal) ->
-      if d.scale = 0 then
-        Some (Z.to_int d.coeff)
-      else
-        Some (Float.to_int (Json.Decimal.to_float d))
-  | `Float f ->
-      Some (Float.to_int f)
   | _ ->
       None
 
@@ -4549,117 +4825,68 @@ and raise_error ~ctx kind_expr msg_expr json =
   in
   Runtime_error.custom ~kind ~value:json message
 
-and del ~ctx:_ path json =
-  match (path, json) with
-  | Key key, `Assoc fields ->
-      let filtered = List.filter (fun (k, _) -> k <> key) fields in
-      yield (`Assoc filtered)
-  | Pipe (Identity, Index indices), `List items when indices <> [] ->
-      let filtered = List.filteri (fun i _ -> not (List.mem i indices)) items in
-      yield (`List filtered)
-  | Index indices, `List items when indices <> [] ->
-      let filtered = List.filteri (fun i _ -> not (List.mem i indices)) items in
-      yield (`List filtered)
-  | _ ->
-      yield json
+and del ~ctx path json =
+  yield
+    (delete_all json (List.map fst (located ~missing:`Delete ~ctx path json)))
 
-and delete_path value path_components =
-  let rec del_at value = function
-    | [] ->
-        `Null
-    | [ `String key ] -> (
-        match value with
-        | `Assoc fields ->
-            `Assoc (List.filter (fun (k, _) -> k <> key) fields)
-        | _ ->
-            value
-      )
-    | [ ((`Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _) as num) ] -> (
-        let idx =
-          match num with
-          | `Int i ->
-              i
-          | `Int64 i ->
-              Int64.to_int i
-          | `Big_int z ->
-              Z.to_int z
-          | `Float f ->
-              Float.to_int f
-          | `Decimal (d : Json.decimal) ->
-              if d.scale = 0 then
-                Z.to_int d.coeff
+and delete_all value paths =
+  let is_root = function [] -> true | _ -> false in
+  let prune to_key =
+    let by_key = Hashtbl.create 16 in
+    List.iter
+      (function
+        | [] ->
+            ()
+        | component :: rest ->
+            Option.iter
+              (fun key -> Hashtbl.add by_key key rest)
+              (to_key component)
+        )
+      paths;
+    fun key value ->
+      match Hashtbl.find_all by_key key with
+      | [] ->
+          Some value
+      | below when List.exists is_root below ->
+          None
+      | below ->
+          Some (delete_all value below)
+  in
+  if List.exists is_root paths then
+    `Null
+  else
+    match value with
+    | `Assoc fields ->
+        let prune = prune (function `String k -> Some k | _ -> None) in
+        `Assoc
+          (List.filter_map
+             (fun (k, v) -> Option.map (fun v -> (k, v)) (prune k v))
+             fields
+          )
+    | `List items ->
+        let len = List.length items in
+        let index component =
+          Option.map
+            (fun i ->
+              if i < 0 then
+                i + len
               else
-                Float.to_int (Json.Decimal.to_float d)
-          | _ ->
-              0
+                i
+            )
+            (json_to_int_opt component)
         in
-        match value with
-        | `List items ->
-            `List (List.filteri (fun i _ -> i <> idx) items)
-        | _ ->
-            value
-      )
-    | `String key :: rest -> (
-        match value with
-        | `Assoc fields ->
-            `Assoc
-              (List.map
-                 (fun (k, v) ->
-                   if k = key then
-                     (k, del_at v rest)
-                   else
-                     (k, v)
-                 )
-                 fields
-              )
-        | _ ->
-            value
-      )
-    | ((`Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _) as num) :: rest
-      -> (
-        let idx =
-          match num with
-          | `Int i ->
-              i
-          | `Int64 i ->
-              Int64.to_int i
-          | `Big_int z ->
-              Z.to_int z
-          | `Float f ->
-              Float.to_int f
-          | `Decimal (d : Json.decimal) ->
-              if d.scale = 0 then
-                Z.to_int d.coeff
-              else
-                Float.to_int (Json.Decimal.to_float d)
-          | _ ->
-              0
-        in
-        match value with
-        | `List items ->
-            `List
-              (List.mapi
-                 (fun i v ->
-                   if i = idx then
-                     del_at v rest
-                   else
-                     v
-                 )
-                 items
-              )
-        | _ ->
-            value
-      )
+        let prune = prune index in
+        `List (List.mapi prune items |> List.filter_map Fun.id)
     | _ ->
         value
-  in
-  match path_components with `List comps -> del_at value comps | _ -> value
 
 and delpaths ~ctx expr json =
   match collect ~ctx expr json with
   | [ `List paths ] ->
-      let result = List.fold_left delete_path json paths in
-      yield result
+      let paths =
+        List.filter_map (function `List p -> Some p | _ -> None) paths
+      in
+      yield (delete_all json paths)
   | [ v ] ->
       Runtime_error.invalid_argument ~fn:"delpaths" ~expected:"array of paths"
         ~found:(Json.type_of v)
@@ -4671,35 +4898,7 @@ and getpath ~ctx path json =
   let paths = collect ~ctx path json in
   match paths with
   | [ `List path_components ] ->
-      let rec navigate value = function
-        | [] ->
-            value
-        | `String key :: rest -> (
-            match value with
-            | `Assoc fields -> (
-                match List.assoc_opt key fields with
-                | Some v ->
-                    navigate v rest
-                | None ->
-                    `Null
-              )
-            | _ ->
-                `Null
-          )
-        | `Int idx :: rest -> (
-            match value with
-            | `List items ->
-                if idx >= 0 && idx < List.length items then
-                  navigate (List.nth items idx) rest
-                else
-                  `Null
-            | _ ->
-                `Null
-          )
-        | _ :: rest ->
-            navigate value rest
-      in
-      yield (navigate json path_components)
+      yield (get_path json path_components)
   | [ v ] ->
       Runtime_error.invalid_argument ~fn:"getpath" ~expected:"array path"
         ~found:(Json.type_of v)
@@ -4712,84 +4911,7 @@ and setpath ~ctx path value_expr json =
   let values = collect ~ctx value_expr json in
   match (paths, values) with
   | [ `List path_components ], [ new_value ] ->
-      let rec set_at value = function
-        | [] ->
-            new_value
-        | `String key :: rest -> (
-            match value with
-            | `Assoc fields ->
-                let updated =
-                  List.map
-                    (fun (k, v) ->
-                      if k = key then
-                        (k, set_at v rest)
-                      else
-                        (k, v)
-                    )
-                    fields
-                in
-                let exists = List.mem_assoc key fields in
-                if exists then
-                  `Assoc updated
-                else
-                  `Assoc (fields @ [ (key, set_at `Null rest) ])
-            | `Null ->
-                `Assoc [ (key, set_at `Null rest) ]
-            | _ ->
-                value
-          )
-        | ((`Int _ | `Int64 _ | `Big_int _ | `Float _ | `Decimal _) as num)
-          :: rest -> (
-            let idx =
-              match num with
-              | `Int i ->
-                  i
-              | `Int64 i ->
-                  Int64.to_int i
-              | `Big_int z ->
-                  Z.to_int z
-              | `Float f ->
-                  Float.to_int f
-              | `Decimal (d : Json.decimal) ->
-                  if d.scale = 0 then
-                    Z.to_int d.coeff
-                  else
-                    Float.to_int (Json.Decimal.to_float d)
-              | _ ->
-                  0
-            in
-            match value with
-            | `List items ->
-                let rec update_list i = function
-                  | [] ->
-                      if i = idx then
-                        [ set_at `Null rest ]
-                      else
-                        []
-                  | x :: xs ->
-                      if i = idx then
-                        set_at x rest :: xs
-                      else
-                        x :: update_list (i + 1) xs
-                in
-                `List (update_list 0 items)
-            | `Null ->
-                let arr =
-                  List.init (idx + 1) (fun i ->
-                      if i = idx then
-                        set_at `Null rest
-                      else
-                        `Null
-                  )
-                in
-                `List arr
-            | _ ->
-                value
-          )
-        | _ :: rest ->
-            set_at value rest
-      in
-      yield (set_at json path_components)
+      yield (set_path json path_components new_value)
   | [ p ], [ _ ] ->
       Runtime_error.invalid_argument ~fn:"setpath" ~expected:"array path"
         ~found:(Json.type_of p)
@@ -4843,95 +4965,39 @@ and pick ~ctx expr json =
   in
   yield result
 
-and paths json = yield_many (List.map (fun p -> `List p) (all_paths_list json))
+and paths json = List.iter (fun (path, _) -> yield (`List path)) (all_paths json)
 
 and paths_filter ~ctx filter_expr json =
-  let all = all_paths_list json in
-  let rec navigate value = function
-    | [] ->
-        value
-    | `String key :: rest -> (
-        match value with
-        | `Assoc fields -> (
-            match List.assoc_opt key fields with
-            | Some v ->
-                navigate v rest
-            | None ->
-                `Null
-          )
-        | _ ->
-            `Null
-      )
-    | `Int idx :: rest -> (
-        match value with
-        | `List items ->
-            if idx >= 0 && idx < List.length items then
-              navigate (List.nth items idx) rest
-            else
-              `Null
-        | _ ->
-            `Null
-      )
-    | `Int64 idx :: rest -> (
-        match value with
-        | `List items ->
-            let idx = Int64.to_int idx in
-            if idx >= 0 && idx < List.length items then
-              navigate (List.nth items idx) rest
-            else
-              `Null
-        | _ ->
-            `Null
-      )
-    | _ :: rest ->
-        navigate value rest
-  in
+  let is_truthy = function `Bool false | `Null -> false | _ -> true in
   List.iter
-    (fun path_components ->
-      let value = navigate json path_components in
-      let results = collect ~ctx filter_expr value in
-      let is_truthy = function `Bool false | `Null -> false | _ -> true in
-      if List.exists is_truthy results then
-        yield
-          (`List
-             (List.map
-                (function
-                  | `String s ->
-                      `String s
-                  | `Int i ->
-                      `Int i
-                  | `Int64 i ->
-                      `Int64 i
-                  | _ ->
-                      `Null
-                  )
-                path_components
-             )
-          )
+    (fun (path, value) ->
+      if List.exists is_truthy (collect ~ctx filter_expr value) then
+        yield (`List path)
     )
-    all
+    (all_paths json)
 
-and all_paths_list json =
-  let rec all_paths current_path value =
+and all_paths json =
+  let rec visit reversed_path acc value =
     match value with
     | `Assoc fields ->
-        List.concat_map
-          (fun (k, v) ->
-            let new_path = current_path @ [ `String k ] in
-            new_path :: all_paths new_path v
-          )
-          fields
+        List.fold_left
+          (fun acc (k, v) -> visit_child reversed_path acc (`String k) v)
+          acc fields
     | `List items ->
-        List.concat_map
-          (fun (i, v) ->
-            let new_path = current_path @ [ `Int i ] in
-            new_path :: all_paths new_path v
+        snd
+          (List.fold_left
+             (fun (i, acc) v ->
+               (i + 1, visit_child reversed_path acc (`Int i) v)
+             )
+             (0, acc) items
           )
-          (List.mapi (fun i v -> (i, v)) items)
     | _ ->
-        []
+        acc
+  and visit_child reversed_path acc key value =
+    let path = key :: reversed_path in
+    visit path ((path, value) :: acc) value
   in
-  all_paths [] json
+  List.rev_map (fun (path, value) -> (List.rev path, value)) (visit [] [] json)
 
 and leaf_paths json =
   let rec find_leaf_paths current_path value =
@@ -4969,40 +5035,8 @@ and slice_expr ~ctx (start_expr : expression option)
 and assign ~ctx path value_expr json =
   let values = collect ~ctx value_expr json in
   let new_value = match values with [] -> `Null | v :: _ -> v in
-  let rec assign_path result p =
-    match p with
-    | Key key -> (
-        match result with
-        | `Assoc fields ->
-            let updated =
-              List.map
-                (fun (k, v) ->
-                  if k = key then
-                    (k, new_value)
-                  else
-                    (k, v)
-                )
-                fields
-            in
-            let exists = List.mem_assoc key fields in
-            if exists then
-              `Assoc updated
-            else
-              `Assoc (fields @ [ (key, new_value) ])
-        | `Null ->
-            `Assoc [ (key, new_value) ]
-        | _ ->
-            result
-      )
-    | Pipe (Identity, right) ->
-        assign_path result right
-    | Comma (left, right) ->
-        let result' = assign_path result left in
-        assign_path result' right
-    | _ ->
-        result
-  in
-  yield (assign_path json path)
+  let paths = List.map fst (located ~missing:`Assign ~ctx path json) in
+  yield (update_paths (fun _ -> [ new_value ]) json paths)
 
 and pluck ~ctx expr json =
   match json with

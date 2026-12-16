@@ -1,6 +1,18 @@
 # Unreleased
 
 - [PERF] **The reader builds only what the query can inspect**: the query is analysed before the input is read. `map(.a.b)`, `.[] | select(.x > 1) | .name`, `map({name, id})`, `length` and `map(.price) | add` skip the rest of the document without allocation. A root `.[] | f`, `map(f)`, `[.[] | f]` or `.` on an array is evaluated one element at a time, so the document is never held in memory. Output, errors and exit codes do not change
+- [FIX] **`|=` and `path` follow every element**: `.[].a |= f` changed the first of two equal elements twice and skipped the second, and nested paths such as `.a[].b |= f` or `(.[] | select(.x)) |= f` changed nothing. `path(...)` had the same errors. `.[-1] |= f` changed nothing. A missing key is still skipped, where jq creates it
+- [FIX] **`=` and `delete` work on nested paths**: `.a.b = 1`, `.[].a = 1`, `delete(.a.b)` and `delete(.[] | select(.x))` returned their input unchanged. `if`, `first(f)`, `last(f)`, `get_path`, `recurse`, `descend`, type filters such as `numbers`, `as` and functions work inside a path too. `=` creates missing keys, as in jq
+- [BREAKING] **`=` and `delete` report a path they cannot follow**: `5 | .a = 1` is now a type error instead of returning `5`. Slices, `limit` and other expressions that are not paths, as in `delete(.[0:2])`, are an error too instead of returning the input. `try` catches both
+- [FIX] **`delete_paths` removes the paths of the original input**: `[1,2,3] | delete_paths([[0],[1]])` gives `[3]` (was `[2]`). Negative indexes work
+- [FIX] **`get_path` accepts indexes from `range` and `keys`**: `[range(3) as $i | get_path([$i])]` returned the whole array for each index
+- [FIX] **An index too large for an integer is out of bounds**: `[1,2] | .[1e30]` returned the first element
+- [FIX] **Setting an index past the end of an array** fills the gap with `null`, instead of changing nothing. Adding to an array at an index above 10,000,000 is an error
+- [FIX] **`nth(n; f)` stops at the requested result**, so `nth(2; infinite)` returns instead of running forever
+- [PERF] **Linear time for `|=`, `path`, `paths(f)`, `transpose`, `. - other`, and `index`, `last_index` and `find_indices` with an array**: they took time proportional to the square of the input. `to_string` no longer allocates a 4 KB buffer per value
+- [PERF] **Reading many indexes of one array**, as in `[range(1000) as $i | .[$i]]`, no longer walks the array each time
+- [PERF] **`add` and `reduce` no longer copy the result at every step**: `map([.]) | add` and `reduce .[] as $x ([]; . + [$x])` took time proportional to the square of the input. On 40,000 elements they go from about 9 seconds to about 14 milliseconds. Objects and strings gain too
+- [PERF] **Repeated object keys share one string**: queries that keep the whole document, such as `sort_by`, run about 6% faster and use about 9% less memory on arrays of similar objects. A document where every key is different reads up to 17% slower
 - [FEATURE] **`--stream-output`**: prints each result of a root `.[] | f` as soon as its element is read, instead of after the whole input is valid. The first query error or `halt` ends the run at once; a JSON error found later follows the results already printed
 - [BREAKING] **Color output now follows `jq`'s rules**: colored output is on only when stdout is a terminal (or `-C`/`--color` forces it), off when piped/redirected or when `NO_COLOR` is set (`-c`/`--no-color` still forces it off; `-C` wins over `NO_COLOR`)
 - [BREAKING] **Empty-needle search now matches `jq`**: `index("")` returns `null` (was `0`); `rindex("")` and `find_indices("")` return `null`/`[]` (previously looped forever)
