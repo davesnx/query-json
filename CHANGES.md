@@ -1,5 +1,6 @@
 # Unreleased
 
+- [FIX] **Large whole numbers print correctly**: a whole-number float of magnitude 2^62 or more printed a wrapped value (`pow(2; 64)` printed `0`); it now prints its digits (`18446744073709551616`). `range` and `limit` no longer wrap at 2^62
 - [PERF] **The reader builds only what the query can inspect**: the query is analysed before the input is read. `map(.a.b)`, `.[] | select(.x > 1) | .name`, `map({name, id})`, `length` and `map(.price) | add` skip the rest of the document without allocation. A root `.[] | f`, `map(f)`, `[.[] | f]` or `.` on an array is evaluated one element at a time, so the document is never held in memory. Output, errors and exit codes do not change
 - [FEATURE] **`--stream-output`**: prints each result of a root `.[] | f` as soon as its element is read, instead of after the whole input is valid. The first query error or `halt` ends the run at once; a JSON error found later follows the results already printed
 - [BREAKING] **Color output now follows `jq`'s rules**: colored output is on only when stdout is a terminal (or `-C`/`--color` forces it), off when piped/redirected or when `NO_COLOR` is set (`-c`/`--no-color` still forces it off; `-C` wins over `NO_COLOR`)
