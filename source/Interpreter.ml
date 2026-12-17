@@ -1441,16 +1441,16 @@ let has ~ctx (json : Json.t) key =
   | _ ->
       fail_invalid_type ~ctx "has" json
 
-let yield_range_list ?(step = 1) start stop =
-  if step = 0 then
+let yield_range_list ?(step = 1L) start stop =
+  if step = 0L then
     ()
   else
     let rec loop current =
-      if (step > 0 && current >= stop) || (step < 0 && current <= stop) then
+      if (step > 0L && current >= stop) || (step < 0L && current <= stop) then
         ()
       else (
-        yield (`Int64 (Int64.of_int current));
-        loop (current + step)
+        yield (`Int64 current);
+        loop (Int64.add current step)
       )
     in
     loop start
@@ -1458,7 +1458,7 @@ let yield_range_list ?(step = 1) start stop =
 let yield_range ?step from upto =
   match upto with
   | None ->
-      yield_range_list 0 from
+      yield_range_list 0L from
   | Some stop ->
       yield_range_list ?step from stop
 
@@ -2792,13 +2792,19 @@ and interp_fn2 ~ctx f e1 e2 json =
   | Until ->
       until_loop ~ctx e1 e2 json
   | Limit -> (
+      let clamp n =
+        Int64.to_int
+          (Int64.min Operators.int64_max_as_int
+             (Int64.max Operators.int64_min_as_int n)
+          )
+      in
       match collect ~ctx e1 json with
       | [ `Int n ] ->
           limit ~ctx n e2 json
       | [ `Int64 n ] ->
-          limit ~ctx (Int64.to_int n) e2 json
+          limit ~ctx (clamp n) e2 json
       | [ `Float f ] ->
-          limit ~ctx (Float.to_int f) e2 json
+          limit ~ctx (clamp (Int64.of_float f)) e2 json
       | [ v ] ->
           Runtime_error.invalid_argument ~fn:"limit" ~expected:"number"
             ~found:(Json.type_of v)
@@ -2958,11 +2964,11 @@ and range_expr ~ctx from_expr upto_expr step_expr json =
     List.filter_map
       (function
         | `Int n ->
-            Some n
+            Some (Int64.of_int n)
         | `Int64 n ->
-            Some (Int64.to_int n)
+            Some n
         | `Float f ->
-            Some (Float.to_int f)
+            Some (Int64.of_float f)
         | _ ->
             None
         )

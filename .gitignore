@@ -19,3 +19,5 @@ dist
 build
 
 _opam
+
+_wasm

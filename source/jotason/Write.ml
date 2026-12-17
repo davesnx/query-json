@@ -425,6 +425,13 @@ module Pretty = struct
   let max_compact_width = 120
 
   let format_g f = format_float "%.6g" f
+  let min_int_float = Float.of_int Int.min_int
+
+  let format_integral f =
+    if f >= min_int_float && f < -.min_int_float then
+      Int.to_string (Float.to_int f)
+    else
+      format_float "%.0f" f
 
   let should_compact (json : t) =
     let exception Not_compact in
@@ -457,7 +464,7 @@ module Pretty = struct
             ( if not (Float.is_finite f) then
                 4
               else if Float.equal (Float.round f) f then
-                String.length (Int.to_string (Float.to_int f))
+                String.length (format_integral f)
               else
                 String.length (format_g f)
             )
@@ -516,7 +523,7 @@ module Pretty = struct
         Buffer.add_string buf "null"
     | _ ->
         if Float.equal (Float.round f) f then
-          Buffer.add_string buf (Int.to_string (Float.to_int f))
+          Buffer.add_string buf (format_integral f)
         else
           Buffer.add_string buf (format_g f)
 

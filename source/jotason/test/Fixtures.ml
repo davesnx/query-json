@@ -47,7 +47,12 @@ let positive_int_value : Json.t = `Int 42
 let negative_int_json = "-123"
 let negative_int_value : Json.t = `Int (-123)
 let max_int_json = "9007199254740991"
-let max_int_value : Json.t = `Int 9007199254740991
+let max_int_value : Json.t =
+  match int_of_string_opt max_int_json with
+  | Some n ->
+      `Int n
+  | None ->
+      `Int64 (Int64.of_string max_int_json)
 let big_int_json = "99999999999999999999999999999"
 
 let big_int_value : Json.t =

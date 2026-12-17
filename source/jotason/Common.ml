@@ -35,7 +35,7 @@ module Decimal = struct
 
   let is_digit c = c >= '0' && c <= '9'
 
-  let max_fast_digits = 18
+  let max_fast_digits = String.length (Int.to_string Int.max_int) - 1
 
   let normalize ?repr coeff scale =
     let rec trim c s =
