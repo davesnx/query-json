@@ -405,6 +405,44 @@ module Operators = struct
   let sub_exact l r = Json.Decimal.sub l r |> json_of_decimal
   let mul_exact l r = Json.Decimal.mul l r |> json_of_decimal
 
+  let index_threshold = 32
+
+  let lookup_fn (entries : (string * Json.t) list) =
+    if List.compare_length_with entries index_threshold <= 0 then
+      fun k -> List.assoc_opt k entries
+    else
+      let tbl = Hashtbl.create (List.length entries) in
+      List.iter
+        (fun (k, v) ->
+          if Stdlib.not (Hashtbl.mem tbl k) then
+            Hashtbl.add tbl k v
+        )
+        entries;
+      fun k -> Hashtbl.find_opt tbl k
+
+  let merge_entries combine l_entries r_entries =
+    let find_r = lookup_fn r_entries in
+    let in_l = lookup_fn l_entries in
+    let[@tail_mod_cons] rec new_keys = function
+      | [] ->
+          []
+      | ((k, _) as entry) :: rest ->
+          if Option.is_some (in_l k) then
+            new_keys rest
+          else
+            entry :: new_keys rest
+    in
+    let[@tail_mod_cons] rec update = function
+      | [] ->
+          new_keys r_entries
+      | (k, v) :: rest ->
+          let v =
+            match find_r k with Some v' -> combine v v' | None -> v
+          in
+          (k, v) :: update rest
+    in
+    update l_entries
+
   let add ~ctx str (left : Json.t) (right : Json.t) : Json.t =
     match (left, right) with
     | ( ((`Int _ | `Int64 _ | `Big_int _ | `Decimal _) as l),
@@ -433,25 +471,7 @@ module Operators = struct
     | `String l, `String r ->
         `String (l ^ r)
     | `Assoc l_entries, `Assoc r_entries ->
-        (* right side wins for duplicate keys (override, not merge) *)
-        let updated_l =
-          List.map
-            (fun (k, v) ->
-              match List.assoc_opt k r_entries with
-              | Some v' ->
-                  (k, v')
-              | None ->
-                  (k, v)
-            )
-            l_entries
-        in
-        (* then add new keys from r that weren't in l *)
-        let new_keys =
-          List.filter
-            (fun (k, _) -> Stdlib.not (List.mem_assoc k l_entries))
-            r_entries
-        in
-        `Assoc (updated_l @ new_keys)
+        `Assoc (merge_entries (fun _ v' -> v') l_entries r_entries)
     | `List l, `List r ->
         `List (l @ r)
     | `Null, r ->
@@ -538,25 +558,7 @@ module Operators = struct
   let rec deep_merge (left : Json.t) (right : Json.t) : Json.t =
     match (left, right) with
     | `Assoc l_entries, `Assoc r_entries ->
-        (* preserve key order: update existing keys from l with recursive merge from r *)
-        let updated_l =
-          List.map
-            (fun (k, v) ->
-              match List.assoc_opt k r_entries with
-              | Some r_val ->
-                  (k, deep_merge v r_val)
-              | None ->
-                  (k, v)
-            )
-            l_entries
-        in
-        (* add new keys from r that weren't in l *)
-        let new_keys =
-          List.filter
-            (fun (k, _) -> Stdlib.not (List.mem_assoc k l_entries))
-            r_entries
-        in
-        `Assoc (updated_l @ new_keys)
+        `Assoc (merge_entries deep_merge l_entries r_entries)
     | _, r ->
         r
 

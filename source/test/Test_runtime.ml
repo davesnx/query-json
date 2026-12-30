@@ -97,6 +97,31 @@ let int64_precision =
     test {|2000000000 * 2000000000|} {|null|} {|4000000000000000000|};
   ]
 
+let merge_duplicates_and_index =
+  let overlap n op =
+    Printf.sprintf
+      {|([range(%d)|{key:"k\(.)",value:.}]|from_entries) as $l | ([range(2; %d)|{key:"k\(.)",value:(.*10)}]|from_entries) as $r | $l %s $r | [keys[0:3], keys[-3:], length, .k0, .k2, .k%d]|}
+      n (n + 2) op (n + 1)
+  in
+  [
+    test {|. + {"a":9,"a":8,"c":1,"c":2}|} {|{"a":1,"a":2,"b":3}|}
+      {|{ "a": 9, "a": 9, "b": 3, "c": 1, "c": 2 }|};
+    test {|. * {"a":9,"a":8,"c":1,"c":2}|} {|{"a":1,"a":2,"b":3}|}
+      {|{ "a": 9, "a": 9, "b": 3, "c": 1, "c": 2 }|};
+    test {|{"a":{"x":1,"x":2},"a":3} * {"a":{"x":5,"y":1}}|} {|null|}
+      {|{ "a": { "x": 5, "x": 5, "y": 1 }, "a": { "x": 5, "y": 1 } }|};
+    test {|from_entries|} {|[{"key":"a","value":1},{"key":"a","value":2}]|}
+      {|{ "a": 1, "a": 2 }|};
+    test (overlap 32 "+") {|null|}
+      {|[ [ "k0", "k1", "k2" ], [ "k31", "k32", "k33" ], 34, 0, 20, 330 ]|};
+    test (overlap 32 "*") {|null|}
+      {|[ [ "k0", "k1", "k2" ], [ "k31", "k32", "k33" ], 34, 0, 20, 330 ]|};
+    test (overlap 33 "+") {|null|}
+      {|[ [ "k0", "k1", "k2" ], [ "k32", "k33", "k34" ], 35, 0, 20, 340 ]|};
+    test (overlap 33 "*") {|null|}
+      {|[ [ "k0", "k1", "k2" ], [ "k32", "k33", "k34" ], 35, 0, 20, 340 ]|};
+  ]
+
 let big_int =
   [
     test {|.|} {|99999999999999999999999999999|}
@@ -1627,6 +1652,7 @@ let tests =
       large_numbers;
       int64_precision;
       big_int;
+      merge_duplicates_and_index;
       object_identifier_index;
       optional_object_identifier_index;
       array_index;
