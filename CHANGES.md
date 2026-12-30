@@ -2,6 +2,7 @@
 
 ## 1.0.0~beta-1
 
+- [BREAKING] **Color output now follows `jq`'s rules**: colored output is on only when stdout is a terminal (or `-C`/`--color` forces it), off when piped/redirected or when `NO_COLOR` is set (`-c`/`--no-color` still forces it off; `-C` wins over `NO_COLOR`)
 - [FIX] **`pow` requires two arguments**: Bare `pow` no longer silently squares the input — it now produces a helpful error pointing to the correct `pow(x; y)` usage
 - [FIX] **Nested `fn` parameter shadowing**: Inner `fn` definitions that reuse an outer parameter name no longer have the outer argument leak into the inner body
 - [FIX] **`Int + Int` arithmetic stays `Int`**: Small integer arithmetic no longer unnecessarily promotes to `Int64`; overflow is detected and promotes only when needed
