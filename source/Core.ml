@@ -34,17 +34,22 @@ let parse ~debug ~colorize input =
       in
       Error (Error.format ~colorize err)
 
+let initial_buffer_size size_hint = max 4096 (min size_hint (1 lsl 27))
+
 let run ?(debug = false) ?(colorize = true) ?(verbose = false) ?(raw = false)
-    ?(summarize = false) query json =
+    ?(summarize = false) ?(size_hint = 0) query json =
   match parse ~debug ~colorize query with
   | Ok runtime -> (
       match Interpreter.execute ~colorize ~verbose runtime json with
       | Ok results ->
-          Ok
-            (results
-            |> List.map (Json.to_string_pretty ~colorize ~summarize ~raw)
-            |> String.concat "\n"
+          let buf = Buffer.create (initial_buffer_size size_hint) in
+          List.iteri
+            (fun i json ->
+              if i > 0 then Buffer.add_char buf '\n';
+              Json.to_buffer_pretty buf json ~colorize ~summarize ~raw
             )
+            results;
+          Ok (Buffer.contents buf)
       | Error err ->
           Error err
       | Halt code ->

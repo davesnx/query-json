@@ -2,6 +2,13 @@ include Common
 include Read
 include Write
 
+let to_buffer_pretty buf json ~colorize ~summarize ~raw =
+  match (raw, json) with
+  | true, `String s ->
+      Buffer.add_string buf s
+  | _ ->
+      Write.Pretty.to_buffer_colored buf ~colorize ~summarize json
+
 let to_string_pretty json ~colorize ~summarize ~raw =
   match (raw, json) with
   | true, `String s ->

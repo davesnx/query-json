@@ -171,6 +171,19 @@ let execution position_0 position_1 verbose debug no_color raw_output null_input
         usage ()
     | Some query -> (
         let output =
+          let size_hint =
+            let size fd = try (Unix.fstat fd).Unix.st_size with _ -> 0 in
+            if null_input then
+              0
+            else
+              match position_1 with
+              | Some f when Sys.file_exists f ->
+                  (try (Unix.stat f).Unix.st_size with _ -> 0)
+              | Some s ->
+                  String.length s
+              | None ->
+                  size Unix.stdin
+          in
           let* json =
             if null_input then
               Ok `Null
@@ -184,7 +197,7 @@ let execution position_0 position_1 verbose debug no_color raw_output null_input
                   Json.parse_channel (Unix.in_channel_of_descr Unix.stdin)
           in
           Core.run ~debug ~colorize ~verbose ~raw:raw_output ~summarize:false
-            query json
+            ~size_hint query json
         in
         match output with
         | Ok results ->

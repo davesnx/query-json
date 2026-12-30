@@ -410,6 +410,8 @@ let show x = Format.asprintf "%a" pp x
 let equal = Common.equal
 
 module Pretty = struct
+  external format_float : string -> float -> string = "caml_format_float"
+
   let indent_str = "  "
   let max_compact_width = 120
 
@@ -446,7 +448,7 @@ module Pretty = struct
               else if Float.equal (Float.round f) f then
                 String.length (Int.to_string (Float.to_int f))
               else
-                String.length (Printf.sprintf "%g" f)
+                String.length (format_float "%.6g" f)
             )
       | `String s ->
           add (String.length s + 2)
@@ -487,7 +489,7 @@ module Pretty = struct
         if Float.equal (Float.round f) f then
           Buffer.add_string buf (Int.to_string (Float.to_int f))
         else
-          Printf.bprintf buf "%g" f
+          Buffer.add_string buf (format_float "%.6g" f)
 
   let write_quoted_string buf s =
     Buffer.add_char buf '"';
@@ -574,6 +576,13 @@ module Pretty = struct
 
   let is_primitive (json : t) =
     match json with `List _ | `Assoc _ -> false | _ -> true
+
+  let write_item_end buf rest =
+    match rest with
+    | [] ->
+        Buffer.add_char buf '\n'
+    | _ ->
+        Buffer.add_string buf ",\n"
 
   let rec write_sep_list :
       'a. Buffer.t -> string -> ('a -> unit) -> 'a list -> unit =
@@ -676,45 +685,23 @@ module Pretty = struct
       | _ ->
           ()
 
-  and write_list_items buf ~value ~key ~reset ~indent items =
-    let write_item ~last x =
-      write_indent buf indent;
-      write_json buf ~value ~key ~reset ~indent x;
-      Buffer.add_string buf
-        ( if last then
-            "\n"
-          else
-            ",\n"
-        )
-    in
-    match items with
+  and write_list_items buf ~value ~key ~reset ~indent = function
     | [] ->
         ()
-    | [ x ] ->
-        write_item ~last:true x
     | x :: rest ->
-        write_item ~last:false x;
+        write_indent buf indent;
+        write_json buf ~value ~key ~reset ~indent x;
+        write_item_end buf rest;
         write_list_items buf ~value ~key ~reset ~indent rest
 
-  and write_assoc_items buf ~value ~key ~reset ~indent items =
-    let write_item ~last (k, v) =
-      write_indent buf indent;
-      write_key buf ~key ~reset k;
-      write_json buf ~value ~key ~reset ~indent v;
-      Buffer.add_string buf
-        ( if last then
-            "\n"
-          else
-            ",\n"
-        )
-    in
-    match items with
+  and write_assoc_items buf ~value ~key ~reset ~indent = function
     | [] ->
         ()
-    | [ kv ] ->
-        write_item ~last:true kv
-    | kv :: rest ->
-        write_item ~last:false kv;
+    | (k, v) :: rest ->
+        write_indent buf indent;
+        write_key buf ~key ~reset k;
+        write_json buf ~value ~key ~reset ~indent v;
+        write_item_end buf rest;
         write_assoc_items buf ~value ~key ~reset ~indent rest
 
   let rec write_compact_plain buf json =
@@ -726,20 +713,39 @@ module Pretty = struct
           Buffer.add_string buf "[]"
       | `List items ->
           Buffer.add_string buf "[ ";
-          write_sep_list buf ", " (write_compact_plain buf) items;
+          write_compact_items_plain buf items;
           Buffer.add_string buf " ]"
       | `Assoc [] ->
           Buffer.add_string buf "{}"
       | `Assoc items ->
           Buffer.add_string buf "{ ";
-          write_sep_list buf ", " (write_compact_entry_plain buf) items;
+          write_compact_entries_plain buf items;
           Buffer.add_string buf " }"
       | _ ->
           ()
 
-  and write_compact_entry_plain buf (k, v) =
-    write_key_plain buf k;
-    write_compact_plain buf v
+  and write_compact_items_plain buf = function
+    | [] ->
+        ()
+    | [ x ] ->
+        write_compact_plain buf x
+    | x :: rest ->
+        write_compact_plain buf x;
+        Buffer.add_string buf ", ";
+        write_compact_items_plain buf rest
+
+  and write_compact_entries_plain buf = function
+    | [] ->
+        ()
+    | (k, v) :: rest ->
+        write_key_plain buf k;
+        write_compact_plain buf v;
+        (match rest with
+        | [] ->
+            ()
+        | _ ->
+            Buffer.add_string buf ", ");
+        write_compact_entries_plain buf rest
 
   let rec write_json_plain buf ~indent json =
     if is_primitive json then
@@ -767,45 +773,23 @@ module Pretty = struct
       | _ ->
           ()
 
-  and write_list_items_plain buf ~indent items =
-    let write_item ~last x =
-      write_indent buf indent;
-      write_json_plain buf ~indent x;
-      Buffer.add_string buf
-        ( if last then
-            "\n"
-          else
-            ",\n"
-        )
-    in
-    match items with
+  and write_list_items_plain buf ~indent = function
     | [] ->
         ()
-    | [ x ] ->
-        write_item ~last:true x
     | x :: rest ->
-        write_item ~last:false x;
+        write_indent buf indent;
+        write_json_plain buf ~indent x;
+        write_item_end buf rest;
         write_list_items_plain buf ~indent rest
 
-  and write_assoc_items_plain buf ~indent items =
-    let write_item ~last (k, v) =
-      write_indent buf indent;
-      write_key_plain buf k;
-      write_json_plain buf ~indent v;
-      Buffer.add_string buf
-        ( if last then
-            "\n"
-          else
-            ",\n"
-        )
-    in
-    match items with
+  and write_assoc_items_plain buf ~indent = function
     | [] ->
         ()
-    | [ kv ] ->
-        write_item ~last:true kv
-    | kv :: rest ->
-        write_item ~last:false kv;
+    | (k, v) :: rest ->
+        write_indent buf indent;
+        write_key_plain buf k;
+        write_json_plain buf ~indent v;
+        write_item_end buf rest;
         write_assoc_items_plain buf ~indent rest
 
   let to_buffer_colored buf ~colorize ~summarize json =
