@@ -1,0 +1,71 @@
+diff --git a/source/Interpreter.ml b/source/Interpreter.ml
+index 8f7d005..e025160 100644
+--- a/source/Interpreter.ml
++++ b/source/Interpreter.ml
+@@ -1835,11 +1835,25 @@ let descend_depth json =
+   in
+   List.rev (descend [] json)
+ 
++let regex_cache_limit = 64
++let regex_cache : (string, Re.re) Hashtbl.t = Hashtbl.create regex_cache_limit
++
++let compile_cached pattern =
++  match Hashtbl.find_opt regex_cache pattern with
++  | Some regex ->
++      regex
++  | None ->
++      let regex = Re.compile (Re.Pcre.re pattern) in
++      if Hashtbl.length regex_cache >= regex_cache_limit then
++        Hashtbl.reset regex_cache;
++      Hashtbl.add regex_cache pattern regex;
++      regex
++
+ let replace_regex ~ctx pattern replacement json =
+   match json with
+   | `String s -> (
+       try
+-        let regex = Re.compile (Re.Pcre.re pattern) in
++        let regex = compile_cached pattern in
+         `String (Re.replace ~all:false regex ~f:(fun _ -> replacement) s)
+       with _ -> json
+     )
+@@ -1850,7 +1864,7 @@ let replace_all_regex ~ctx pattern replacement json =
+   match json with
+   | `String s -> (
+       try
+-        let regex = Re.compile (Re.Pcre.re pattern) in
++        let regex = compile_cached pattern in
+         `String (Re.replace regex ~f:(fun _ -> replacement) s)
+       with _ -> json
+     )
+diff --git a/source/test/Test_runtime.ml b/source/test/Test_runtime.ml
+index de33607..fd69e12 100644
+--- a/source/test/Test_runtime.ml
++++ b/source/test/Test_runtime.ml
+@@ -942,6 +942,26 @@ let regex_sub_gsub =
+     (* TODO: test {|[sub("(?<a>.)"; "\(.a|to_uppercase)", "\(.a|to_lowercase)")]|} {|"aB"|} {|["AB","aB"]|}; *)
+     (* TODO: test {|gsub("(?<x>.)[^a]*"; "+\(.x)-")|} {|"Abcabc"|} {|"+A-+a-"|}; *)
+     (* TODO: test {|[gsub("p"; "a", "b")]|} {|"p"|} {|["a","b"]|}; *)
++    test {|sub("("; "x")|} {|"a(b"|} {|"a(b"|};
++    test {|gsub("["; "x")|} {|"a[b"|} {|"a[b"|};
++    test {|[.[] | gsub("("; "x")]|} {|["a","b"]|} {|[ "a", "b" ]|};
++    test {|sub("a"; "1") | sub("b"; "2")|} {|"ab"|} {|"12"|};
++    test {|[.[] | sub("a"; "X")], [.[] | gsub("a"; "X")]|} {|["aaa","bab"]|}
++      "[ \"Xaa\", \"bXb\" ]\n[ \"XXX\", \"bXb\" ]";
++    test {|[.[] | gsub("a"; "1")] | length|} {|["a","b"]|} {|2|};
++    test {|gsub("(a"; "x") | gsub("a"; "y")|} {|"aa"|} {|"yy"|};
++    test
++      (String.concat " | "
++         (List.init 70 (fun i -> Printf.sprintf {|gsub("k%dx"; "<%d>")|} i i))
++      )
++      ("\""
++      ^ String.concat "" (List.init 70 (fun i -> Printf.sprintf "k%dx " i))
++      ^ "\""
++      )
++      ("\""
++      ^ String.concat "" (List.init 70 (fun i -> Printf.sprintf "<%d> " i))
++      ^ "\""
++      );
+   ]
+ 
+ let regex_scan =

@@ -702,37 +702,88 @@ module Operators = struct
         apply_float_operation ~ctx "%" mod_float left right
 end
 
+module Literal_str = struct
+  let find_from haystack needle pos =
+    let n = String.length haystack in
+    let m = String.length needle in
+    let c = String.unsafe_get needle 0 in
+    let last = n - m in
+    let rec scan i =
+      if i > last then
+        -1
+      else
+        match String.index_from_opt haystack i c with
+        | None ->
+            -1
+        | Some j when j > last ->
+            -1
+        | Some j ->
+            let rec eq k =
+              k = m
+              || String.unsafe_get haystack (j + k) = String.unsafe_get needle k
+                 && eq (k + 1)
+            in
+            if eq 1 then
+              j
+            else
+              scan (j + 1)
+    in
+    if pos > last then
+      -1
+    else
+      scan pos
+
+  let contains haystack needle =
+    needle = "" || find_from haystack needle 0 >= 0
+
+  let split haystack sep =
+    let m = String.length sep in
+    let rec go start acc =
+      match find_from haystack sep start with
+      | -1 ->
+          List.rev (String.sub haystack start (String.length haystack - start) :: acc)
+      | i ->
+          go (i + m) (String.sub haystack start (i - start) :: acc)
+    in
+    go 0 []
+end
+
 module Search = struct
   let string_first haystack needle =
-    match Re.exec_opt (Re.compile (Re.str needle)) haystack with
-    | Some g ->
-        Some (fst (Re.Group.offset g 0))
-    | None ->
-        None
+    if needle = "" then
+      None
+    else
+      match Literal_str.find_from haystack needle 0 with
+      | -1 ->
+          None
+      | i ->
+          Some i
 
   let string_last haystack needle =
-    let compiled = Re.compile (Re.str needle) in
-    let rec search pos last =
-      match Re.exec_opt ~pos compiled haystack with
-      | Some g ->
-          let found = fst (Re.Group.offset g 0) in
-          search (found + 1) (Some found)
-      | None ->
-          last
-    in
-    search 0 None
+    if needle = "" then
+      None
+    else
+      let rec search pos last =
+        match Literal_str.find_from haystack needle pos with
+        | -1 ->
+            last
+        | found ->
+            search (found + 1) (Some found)
+      in
+      search 0 None
 
   let string_all haystack needle =
-    let compiled = Re.compile (Re.str needle) in
-    let rec search pos acc =
-      match Re.exec_opt ~pos compiled haystack with
-      | Some g ->
-          let found = fst (Re.Group.offset g 0) in
-          search (found + 1) (found :: acc)
-      | None ->
-          List.rev acc
-    in
-    search 0 []
+    if needle = "" then
+      []
+    else
+      let rec search pos acc =
+        match Literal_str.find_from haystack needle pos with
+        | -1 ->
+            List.rev acc
+        | found ->
+            search (found + 1) (found :: acc)
+      in
+      search 0 []
 
   let sublist_matches_at haystack sublist idx =
     let sublen = List.length sublist in
@@ -1835,11 +1886,25 @@ let descend_depth json =
   in
   List.rev (descend [] json)
 
+let regex_cache_limit = 64
+let regex_cache : (string, Re.re) Hashtbl.t = Hashtbl.create regex_cache_limit
+
+let compile_cached pattern =
+  match Hashtbl.find_opt regex_cache pattern with
+  | Some regex ->
+      regex
+  | None ->
+      let regex = Re.compile (Re.Pcre.re pattern) in
+      if Hashtbl.length regex_cache >= regex_cache_limit then
+        Hashtbl.reset regex_cache;
+      Hashtbl.add regex_cache pattern regex;
+      regex
+
 let replace_regex ~ctx pattern replacement json =
   match json with
   | `String s -> (
       try
-        let regex = Re.compile (Re.Pcre.re pattern) in
+        let regex = compile_cached pattern in
         `String (Re.replace ~all:false regex ~f:(fun _ -> replacement) s)
       with _ -> json
     )
@@ -1850,7 +1915,7 @@ let replace_all_regex ~ctx pattern replacement json =
   match json with
   | `String s -> (
       try
-        let regex = Re.compile (Re.Pcre.re pattern) in
+        let regex = compile_cached pattern in
         `String (Re.replace regex ~f:(fun _ -> replacement) s)
       with _ -> json
     )

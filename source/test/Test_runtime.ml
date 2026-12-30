@@ -942,6 +942,26 @@ let regex_sub_gsub =
     (* TODO: test {|[sub("(?<a>.)"; "\(.a|to_uppercase)", "\(.a|to_lowercase)")]|} {|"aB"|} {|["AB","aB"]|}; *)
     (* TODO: test {|gsub("(?<x>.)[^a]*"; "+\(.x)-")|} {|"Abcabc"|} {|"+A-+a-"|}; *)
     (* TODO: test {|[gsub("p"; "a", "b")]|} {|"p"|} {|["a","b"]|}; *)
+    test {|sub("("; "x")|} {|"a(b"|} {|"a(b"|};
+    test {|gsub("["; "x")|} {|"a[b"|} {|"a[b"|};
+    test {|[.[] | gsub("("; "x")]|} {|["a","b"]|} {|[ "a", "b" ]|};
+    test {|sub("a"; "1") | sub("b"; "2")|} {|"ab"|} {|"12"|};
+    test {|[.[] | sub("a"; "X")], [.[] | gsub("a"; "X")]|} {|["aaa","bab"]|}
+      "[ \"Xaa\", \"bXb\" ]\n[ \"XXX\", \"bXb\" ]";
+    test {|[.[] | gsub("a"; "1")] | length|} {|["a","b"]|} {|2|};
+    test {|gsub("(a"; "x") | gsub("a"; "y")|} {|"aa"|} {|"yy"|};
+    test
+      (String.concat " | "
+         (List.init 70 (fun i -> Printf.sprintf {|gsub("k%dx"; "<%d>")|} i i))
+      )
+      ("\""
+      ^ String.concat "" (List.init 70 (fun i -> Printf.sprintf "k%dx " i))
+      ^ "\""
+      )
+      ("\""
+      ^ String.concat "" (List.init 70 (fun i -> Printf.sprintf "<%d> " i))
+      ^ "\""
+      );
   ]
 
 let regex_scan =
