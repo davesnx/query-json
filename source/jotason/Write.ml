@@ -8,19 +8,19 @@ let hex n =
         n + 87
     )
 
-let write_special src start stop ob str =
+let write_special src (local_ start) stop ob str =
   Buffer.add_substring ob src !start (stop - !start);
   Buffer.add_string ob str;
   start := stop + 1
 
-let write_control_char src start stop ob c =
+let write_control_char src (local_ start) stop ob c =
   Buffer.add_substring ob src !start (stop - !start);
   Buffer.add_string ob "\\u00";
   Buffer.add_char ob (hex (Char.code c lsr 4));
   Buffer.add_char ob (hex (Char.code c land 0xf));
   start := stop + 1
 
-let finish_string src start ob =
+let finish_string src (local_ start) ob =
   try Buffer.add_substring ob src !start (String.length src - !start)
   with exc ->
     Printf.eprintf "src=%S start=%i len=%i\n%!" src !start
@@ -28,7 +28,7 @@ let finish_string src start ob =
     raise exc
 
 let write_string_body ob s =
-  let start = ref 0 in
+  let start = stack_ (ref 0) in
   for i = 0 to String.length s - 1 do
     match s.[i] with
     | '"' ->
@@ -50,7 +50,7 @@ let write_string_body ob s =
     | _ ->
         ()
   done;
-  finish_string s start ob
+  (finish_string s start ob [@nontail])
 
 let write_string ob s =
   Buffer.add_char ob '"';
@@ -576,7 +576,7 @@ module Pretty = struct
     match json with `List _ | `Assoc _ -> false | _ -> true
 
   let rec write_sep_list :
-      'a. Buffer.t -> string -> ('a -> unit) -> 'a list -> unit =
+      'a. Buffer.t -> string -> local_ ('a -> unit) -> 'a list -> unit =
    fun buf sep write_item -> function
     | [] ->
         ()
@@ -596,14 +596,14 @@ module Pretty = struct
           Buffer.add_string buf "[]"
       | `List items ->
           Buffer.add_string buf "[ ";
-          write_sep_list buf ", " (write_compact buf ~value ~key ~reset) items;
+          write_sep_list buf ", " (stack_ (fun x -> (write_compact buf ~value ~key ~reset) x)) items;
           Buffer.add_string buf " ]"
       | `Assoc [] ->
           Buffer.add_string buf "{}"
       | `Assoc items ->
           Buffer.add_string buf "{ ";
           write_sep_list buf ", "
-            (write_compact_entry buf ~value ~key ~reset)
+            (stack_ (fun x -> (write_compact_entry buf ~value ~key ~reset) x))
             items;
           Buffer.add_string buf " }"
       | _ ->
@@ -638,7 +638,7 @@ module Pretty = struct
     | `Assoc items ->
         Buffer.add_string buf "{ ";
         write_sep_list buf ", "
-          (write_summarized_entry buf ~key ~meta ~reset)
+          (stack_ (fun x -> (write_summarized_entry buf ~key ~meta ~reset) x))
           items;
         Buffer.add_string buf " }"
     | _ ->
@@ -677,7 +677,7 @@ module Pretty = struct
           ()
 
   and write_list_items buf ~value ~key ~reset ~indent items =
-    let write_item ~last x =
+    let local_ write_item ~last x =
       write_indent buf indent;
       write_json buf ~value ~key ~reset ~indent x;
       Buffer.add_string buf
@@ -691,13 +691,13 @@ module Pretty = struct
     | [] ->
         ()
     | [ x ] ->
-        write_item ~last:true x
+        (write_item ~last:true x [@nontail])
     | x :: rest ->
         write_item ~last:false x;
         write_list_items buf ~value ~key ~reset ~indent rest
 
   and write_assoc_items buf ~value ~key ~reset ~indent items =
-    let write_item ~last (k, v) =
+    let local_ write_item ~last (k, v) =
       write_indent buf indent;
       write_key buf ~key ~reset k;
       write_json buf ~value ~key ~reset ~indent v;
@@ -712,7 +712,7 @@ module Pretty = struct
     | [] ->
         ()
     | [ kv ] ->
-        write_item ~last:true kv
+        (write_item ~last:true kv [@nontail])
     | kv :: rest ->
         write_item ~last:false kv;
         write_assoc_items buf ~value ~key ~reset ~indent rest
@@ -726,13 +726,13 @@ module Pretty = struct
           Buffer.add_string buf "[]"
       | `List items ->
           Buffer.add_string buf "[ ";
-          write_sep_list buf ", " (write_compact_plain buf) items;
+          write_sep_list buf ", " (stack_ (fun x -> (write_compact_plain buf) x)) items;
           Buffer.add_string buf " ]"
       | `Assoc [] ->
           Buffer.add_string buf "{}"
       | `Assoc items ->
           Buffer.add_string buf "{ ";
-          write_sep_list buf ", " (write_compact_entry_plain buf) items;
+          write_sep_list buf ", " (stack_ (fun x -> (write_compact_entry_plain buf) x)) items;
           Buffer.add_string buf " }"
       | _ ->
           ()
@@ -768,7 +768,7 @@ module Pretty = struct
           ()
 
   and write_list_items_plain buf ~indent items =
-    let write_item ~last x =
+    let local_ write_item ~last x =
       write_indent buf indent;
       write_json_plain buf ~indent x;
       Buffer.add_string buf
@@ -782,13 +782,13 @@ module Pretty = struct
     | [] ->
         ()
     | [ x ] ->
-        write_item ~last:true x
+        (write_item ~last:true x [@nontail])
     | x :: rest ->
         write_item ~last:false x;
         write_list_items_plain buf ~indent rest
 
   and write_assoc_items_plain buf ~indent items =
-    let write_item ~last (k, v) =
+    let local_ write_item ~last (k, v) =
       write_indent buf indent;
       write_key_plain buf k;
       write_json_plain buf ~indent v;
@@ -803,7 +803,7 @@ module Pretty = struct
     | [] ->
         ()
     | [ kv ] ->
-        write_item ~last:true kv
+        (write_item ~last:true kv [@nontail])
     | kv :: rest ->
         write_item ~last:false kv;
         write_assoc_items_plain buf ~indent rest

@@ -31,7 +31,7 @@ module Decimal = struct
     else
       Z.pow five n
 
-  let z_of_string_opt s = try Some (Z.of_string s) with _ -> None
+  let z_of_string_or_null s = try This (Z.of_string s) with _ -> Null
 
   let normalize ?repr coeff scale =
     let rec trim c s =
@@ -51,7 +51,7 @@ module Decimal = struct
 
   let parse_exponent s i len =
     if i >= len || (s.[i] <> 'e' && s.[i] <> 'E') then
-      Some (0, i)
+      #(true, 0, i)
     else
       let j = ref (i + 1) in
       let exp_sign =
@@ -69,12 +69,12 @@ module Decimal = struct
         incr j
       done;
       if !j = exp_start then
-        None
+        #(false, 0, 0)
       else
-        Some
-          ( exp_sign * int_of_string (String.sub s exp_start (!j - exp_start)),
-            !j
-          )
+        #( true,
+           exp_sign * int_of_string (String.sub s exp_start (!j - exp_start)),
+           !j
+         )
 
   let of_lexeme_opt s =
     let len = String.length s in
@@ -109,29 +109,29 @@ module Decimal = struct
             done;
             let frac_len = !i - frac_start in
             if frac_len = 0 then
-              None
+              Null
             else
-              Some (String.sub s frac_start frac_len)
+              This (String.sub s frac_start frac_len)
           ) else
-            Some ""
+            This ""
         in
         match frac_part with
-        | None ->
+        | Null ->
             None
-        | Some frac_part -> (
+        | This frac_part -> (
             match parse_exponent s !i len with
-            | None ->
+            | #(false, _, _) ->
                 None
-            | Some (exp, stop) -> (
+            | #(true, exp, stop) -> (
                 if stop <> len then
                   None
                 else
                   let int_part = String.sub s int_start int_len in
                   let digits = int_part ^ frac_part in
-                  match z_of_string_opt digits with
-                  | None ->
+                  match z_of_string_or_null digits with
+                  | Null ->
                       None
-                  | Some z ->
+                  | This z ->
                       let coeff =
                         if sign < 0 then
                           Z.neg z
@@ -273,11 +273,12 @@ type lexer_state = {
   mutable lnum : int; (* Current line number (starting from 1) *)
   mutable bol : int;
       (* Absolute position of the first character of the current line (starting from 0) *)
-  mutable fname : string option; (* Name describing the input file *)
+  mutable fname : string or_null; (* Name describing the input file *)
 }
 
 let init_lexer ?buf ?fname ?(lnum = 1) () =
   let buf = match buf with None -> Buffer.create 256 | Some buf -> buf in
+  let fname = match fname with Some f -> This f | None -> Null in
   { buf; lnum; bol = 0; fname }
 
 (** Get numeric value as float for comparison, None for non-numeric types *)

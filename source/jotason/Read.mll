@@ -27,11 +27,11 @@
     buf : Buffer.t;
     mutable lnum : int;
     mutable bol : int;
-    mutable fname : string option;
+    mutable fname : string or_null;
   }
 
   (* Character conversion helpers *)
-  let dec c = Char.code c - 48
+  let[@inline] dec c = Char.code c - 48
 
   let hex c =
     match c with
@@ -48,8 +48,8 @@
     let pos2 = max pos1 (offs + lexbuf.lex_curr_pos - bol) in
     let file_line =
       match v.fname with
-      | None -> "Line"
-      | Some s -> Printf.sprintf "File %s, line" s
+      | Null -> "Line"
+      | This s -> Printf.sprintf "File %s, line" s
     in
     let bytes =
       if pos1 = pos2 then Printf.sprintf "byte %i" (pos1 + 1)
@@ -97,7 +97,7 @@
 
   exception Int_overflow
 
-  let extract_positive_int (lexbuf : Lexing.lexbuf) =
+  let[@inline] [@zero_alloc] extract_positive_int (local_ lexbuf : Lexing.lexbuf) =
     let start = lexbuf.lex_start_pos in
     let stop = lexbuf.lex_curr_pos in
     let s = lexbuf.lex_buffer in
@@ -108,7 +108,7 @@
     done;
     if !n < 0 then raise Int_overflow else !n
 
-  let extract_negative_int (lexbuf : Lexing.lexbuf) =
+  let[@inline] [@zero_alloc] extract_negative_int (local_ lexbuf : Lexing.lexbuf) =
     let start = lexbuf.lex_start_pos + 1 in
     let stop = lexbuf.lex_curr_pos in
     let s = lexbuf.lex_buffer in
@@ -135,11 +135,11 @@
       with Failure _ -> `Big_int (Z.of_string s)
 
   (* Position tracking *)
-  let newline v (lexbuf : Lexing.lexbuf) =
+  let[@inline] [@zero_alloc] newline v (local_ lexbuf : Lexing.lexbuf) =
     v.lnum <- v.lnum + 1;
     v.bol <- lexbuf.lex_abs_pos + lexbuf.lex_curr_pos
 
-  let add_lexeme buf (lexbuf : Lexing.lexbuf) =
+  let[@inline] add_lexeme buf (local_ lexbuf : Lexing.lexbuf) =
     let len = lexbuf.lex_curr_pos - lexbuf.lex_start_pos in
     Buffer.add_subbytes buf lexbuf.lex_buffer lexbuf.lex_start_pos len
 

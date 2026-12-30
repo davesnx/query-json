@@ -191,21 +191,40 @@ let user_error value =
 let yield_many items = List.iter yield items
 
 let on_yield fn ~then_ =
-  match fn () with
-  | () ->
-      ()
-  | effect Yield v, k ->
-      then_ v;
-      Effect.Deep.continue k ()
+  let handler : unit Effect.Deep.effect_handler =
+    {
+      effc =
+        (fun (type a) (eff : a Effect.t) ->
+          match eff with
+          | Yield v ->
+              Some
+                (fun (k : (a, _) Effect.Deep.continuation) ->
+                  then_ v;
+                  Effect.Deep.continue k ()
+                )
+          | _ ->
+              None
+        );
+    }
+  in
+  Effect.Deep.try_with fn () handler
 
 let swallow_errors fn ~on_fail =
-  match fn () with
-  | () ->
-      ()
-  | effect Runtime_error.Fail _, _ ->
-      on_fail ()
-  | effect User_error _, _ ->
-      on_fail ()
+  let handler : unit Effect.Deep.effect_handler =
+    {
+      effc =
+        (fun (type a) (eff : a Effect.t) ->
+          match eff with
+          | Runtime_error.Fail _ ->
+              Some (fun (_ : (a, _) Effect.Deep.continuation) -> on_fail ())
+          | User_error _ ->
+              Some (fun (_ : (a, _) Effect.Deep.continuation) -> on_fail ())
+          | _ ->
+              None
+        );
+    }
+  in
+  Effect.Deep.try_with fn () handler
 
 let catch_errors fn ~on_user_error ~on_runtime_error =
   let handler : unit Effect.Deep.effect_handler =
@@ -232,14 +251,7 @@ let catch_errors fn ~on_user_error ~on_runtime_error =
 
 let run_and_collect_results fn =
   let acc = ref [] in
-  let () =
-    match fn () with
-    | () ->
-        ()
-    | effect Yield v, k ->
-        acc := v :: !acc;
-        Effect.Deep.continue k ()
-  in
+  on_yield fn ~then_:(fun v -> acc := v :: !acc);
   List.rev !acc
 
 let rec substitute_params (params : string list) (args : expression list)
@@ -2021,13 +2033,23 @@ let join_sep ~ctx sep json =
   | _ ->
       fail_invalid_type ~ctx "join" json
 
+let rec assoc_str_or_null (key : string) (l : (string * Json.t) list) : Json.t or_null =
+  match l with
+  | [] ->
+      Null
+  | (k, v) :: rest ->
+      if String.equal k key then
+        This v
+      else
+        assoc_str_or_null key rest
+
 let member ~ctx:_ (key : string) (json : Json.t) =
   match json with
   | `Assoc assoc -> (
-      match List.assoc_opt key assoc with
-      | Some value ->
+      match assoc_str_or_null key assoc with
+      | This value ->
           value
-      | None ->
+      | Null ->
           Runtime_error.key_not_found ~key ~value:json
     )
   | `Null ->
@@ -2191,11 +2213,20 @@ let rec interp ~ctx expression json : unit =
   | Object list ->
       objects ~ctx list json
   | Optional expr -> (
-      match (fun () -> interp ~ctx expr json) () with
-      | () ->
-          ()
-      | effect Runtime_error.Fail _, _ ->
-          yield `Null
+      let handler : unit Effect.Deep.effect_handler =
+        {
+          effc =
+            (fun (type a) (eff : a Effect.t) ->
+              match eff with
+              | Runtime_error.Fail _ ->
+                  Some
+                    (fun (_ : (a, _) Effect.Deep.continuation) -> yield `Null)
+              | _ ->
+                  None
+            );
+        }
+      in
+      Effect.Deep.try_with (fun () -> interp ~ctx expr json) () handler
     )
   | Dynamic_access expr ->
       dynamic_access ~ctx expr json
@@ -3867,13 +3898,19 @@ and first_of_array ~ctx json =
 
 and first_of_expr ~ctx expr json =
   let found = ref None in
-  let () =
-    match (fun () -> interp ~ctx expr json) () with
-    | () ->
-        ()
-    | effect Yield v, _ ->
-        found := Some v
+  let handler : unit Effect.Deep.effect_handler =
+    {
+      effc =
+        (fun (type a) (eff : a Effect.t) ->
+          match eff with
+          | Yield v ->
+              Some (fun (_ : (a, _) Effect.Deep.continuation) -> found := Some v)
+          | _ ->
+              None
+        );
+    }
   in
+  Effect.Deep.try_with (fun () -> interp ~ctx expr json) () handler;
   match !found with
   | None ->
       Runtime_error.empty_result ~op:"first"
@@ -4294,15 +4331,26 @@ and try_catch ~ctx expr handler finally_expr json =
 
 and limit ~ctx n expr json =
   let count = ref 0 in
-  match (fun () -> interp ~ctx expr json) () with
-  | () ->
-      ()
-  | effect Yield v, k ->
-      if !count < n then (
-        incr count;
-        yield v;
-        Effect.Deep.continue k ()
-      )
+  let handler : unit Effect.Deep.effect_handler =
+    {
+      effc =
+        (fun (type a) (eff : a Effect.t) ->
+          match eff with
+          | Yield v ->
+              Some
+                (fun (k : (a, _) Effect.Deep.continuation) ->
+                  if !count < n then (
+                    incr count;
+                    yield v;
+                    Effect.Deep.continue k ()
+                  )
+                )
+          | _ ->
+              None
+        );
+    }
+  in
+  Effect.Deep.try_with (fun () -> interp ~ctx expr json) () handler
 
 and skip ~ctx n expr json =
   let count = ref 0 in
@@ -5040,21 +5088,41 @@ let execute ~colorize ~verbose ?(env = []) expr json =
     in
     Error.format ~colorize qerr
   in
-  match collect ~ctx expr json with
-  | results ->
-      Ok results
-  | effect Runtime_error.Fail err, _ ->
-      Error (format_error err)
-  | effect User_error value, _ ->
-      let message = Json.to_string value in
-      let qerr = Error.runtime_error ~kind:"user_error" ~message ~value () in
-      Error (Error.format ~colorize qerr)
-  | effect Break, _ ->
-      let err =
-        Error.context_error ~message:"break used outside of loop context"
-      in
-      Error (Error.format ~colorize err)
-  | effect Halt exit_code, _ ->
-      Halt exit_code
-  | exception e ->
-      Error (Printexc.to_string e)
+  Effect.Deep.match_with
+    (fun () -> collect ~ctx expr json)
+    ()
+    {
+      retc = (fun results -> Ok results);
+      exnc = (fun e -> Error (Printexc.to_string e));
+      effc =
+        (fun (type a) (eff : a Effect.t) ->
+          match eff with
+          | Runtime_error.Fail err ->
+              Some
+                (fun (_ : (a, _) Effect.Deep.continuation) ->
+                  Error (format_error err)
+                )
+          | User_error value ->
+              Some
+                (fun (_ : (a, _) Effect.Deep.continuation) ->
+                  let message = Json.to_string value in
+                  let qerr =
+                    Error.runtime_error ~kind:"user_error" ~message ~value ()
+                  in
+                  Error (Error.format ~colorize qerr)
+                )
+          | Break ->
+              Some
+                (fun (_ : (a, _) Effect.Deep.continuation) ->
+                  let err =
+                    Error.context_error
+                      ~message:"break used outside of loop context"
+                  in
+                  Error (Error.format ~colorize err)
+                )
+          | Halt exit_code ->
+              Some (fun (_ : (a, _) Effect.Deep.continuation) -> Halt exit_code)
+          | _ ->
+              None
+        );
+    }
