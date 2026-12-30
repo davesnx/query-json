@@ -59,6 +59,19 @@ dune exec benchmarks/bench_gc_pressure.exe -- --file benchmarks/big.json --itera
 
 See [`gc-pressure-baseline.md`](./gc-pressure-baseline.md) for one local OCaml 5.4.0 baseline and [`gc-pressure-ocaml-5.5-beta1.md`](./gc-pressure-ocaml-5.5-beta1.md) for a local OCaml 5.5.0 beta1 run.
 
+## GC Latency of the CLI
+
+`make bench-gc` runs `query-json '.' benchmarks/huge.json` under
+[`olly`](https://github.com/tarides/runtime_events_tools), which reads the
+OCaml 5 runtime events of the process and reports GC time, GC overhead, and
+GC pause latency percentiles. `olly` must be built in the same switch as
+query-json:
+
+```bash
+opam install runtime_events_tools
+make bench-gc
+```
+
 ## Detailed Results
 
 ### Small File Tests (1.3KB)

@@ -186,6 +186,11 @@ demo-all: demo-all-cast demo-all-gif ## Record and render all demos
 bench: ## Run benchmarks
 	./benchmarks/bench.sh
 
+.PHONY: bench-gc
+bench-gc: ## Report GC time and pause latency of the CLI on huge.json (needs olly from runtime_events_tools)
+	$(DUNE) build --root . --profile=release cli/cli.exe
+	opam exec -- olly gc-stats -o /dev/stderr -- _build/default/cli/cli.exe '.' benchmarks/huge.json > /dev/null
+
 .PHONY: bench-parser
 bench-parser: ## Run parser-only benchmark
 	$(DUNE) exec --root . benchmarks/bench_parser.exe
