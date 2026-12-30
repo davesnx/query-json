@@ -26,6 +26,16 @@ MIN_RUNS=3 WARMUP=1 ./benchmarks/bench.sh
 
 The benchmark suite uses [hyperfine](https://github.com/sharkdp/hyperfine) for accurate, statistical benchmarking with warmup runs and multiple iterations.
 
+## Allocation Benchmark
+
+`bench_allocations` checks fixed allocation budgets for Jotason parsing and writing, and for query-json parsing, execution, and full runs. It exits with a non-zero status when a case exceeds its budget, so it can detect allocation regressions in CI.
+
+```bash
+make bench-allocations
+```
+
+The budgets measure OCaml heap bytes allocated per operation. Update a budget only when an intended change needs more memory and the new result has been reviewed.
+
 ## GC Pressure / OCaml Compactor Benchmark
 
 `bench_gc_pressure` is an in-process benchmark for comparing OCaml runtime GC and compaction behavior. It is intended for testing runtime branches such as [`new_compactor`](https://github.com/sadiqj/ocaml/tree/new_compactor), where CLI wall-clock benchmarks hide the compactor signal behind process startup, parsing, and I/O noise.

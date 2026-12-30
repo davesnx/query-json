@@ -184,6 +184,10 @@ bench: ## Run benchmarks
 bench-parser: ## Run parser-only benchmark
 	$(DUNE) exec benchmarks/bench_parser.exe
 
+.PHONY: bench-allocations
+bench-allocations: ## Check allocation budgets
+	$(DUNE) exec benchmarks/bench_allocations.exe
+
 .PHONY: release
 release: ## Create a new release (usage: make release VERSION=1.2.3)
 	@if [ -z "$(VERSION)" ]; then \
