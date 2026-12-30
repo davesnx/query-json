@@ -148,6 +148,91 @@ module Decimal = struct
               )
           )
 
+  exception Not_machine_sized
+
+  let of_lexeme_machine s =
+    let len = String.length s in
+    let neg = len > 0 && s.[0] = '-' in
+    let i =
+      ref
+        ( if neg then
+            1
+          else
+            0
+        )
+    in
+    let n = ref 0 in
+    let significant = ref 0 in
+    let is_digit c = c >= '0' && c <= '9' in
+    let add_digits () =
+      let start = !i in
+      while !i < len && is_digit (String.unsafe_get s !i) do
+        let d = Char.code (String.unsafe_get s !i) - 48 in
+        if !significant > 0 || d <> 0 then (
+          incr significant;
+          if !significant > 18 then raise Not_machine_sized;
+          n := (!n * 10) + d
+        );
+        incr i
+      done;
+      !i - start
+    in
+    if add_digits () = 0 then raise Not_machine_sized;
+    let frac_len =
+      if !i < len && s.[!i] = '.' then (
+        incr i;
+        let l = add_digits () in
+        if l = 0 then raise Not_machine_sized;
+        l
+      ) else
+        0
+    in
+    let exp =
+      if !i < len && (s.[!i] = 'e' || s.[!i] = 'E') then (
+        incr i;
+        let exp_neg = !i < len && s.[!i] = '-' in
+        if !i < len && (s.[!i] = '-' || s.[!i] = '+') then incr i;
+        let start = !i in
+        let e = ref 0 in
+        while !i < len && is_digit s.[!i] do
+          e := (!e * 10) + (Char.code s.[!i] - 48);
+          incr i;
+          if !i - start > 9 then raise Not_machine_sized
+        done;
+        if !i = start then raise Not_machine_sized;
+        if exp_neg then
+          - !e
+        else
+          !e
+      ) else
+        0
+    in
+    if !i <> len then raise Not_machine_sized;
+    if !n = 0 then
+      { coeff = Z.zero; scale = 0; repr = Some s }
+    else
+      let scale = ref (frac_len - exp) in
+      let n = ref !n in
+      while !scale > 0 && !n mod 10 = 0 do
+        n := !n / 10;
+        decr scale
+      done;
+      let coeff =
+        Z.of_int
+          ( if neg then
+              - !n
+            else
+              !n
+          )
+      in
+      if !scale >= 0 then
+        { coeff; scale = !scale; repr = Some s }
+      else
+        normalize ~repr:s (Z.mul coeff (pow10 (- !scale))) 0
+
+  let of_lexeme_opt s =
+    try Some (of_lexeme_machine s) with Not_machine_sized -> of_lexeme_opt s
+
   let of_lexeme_exn s =
     match of_lexeme_opt s with
     | Some d ->

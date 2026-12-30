@@ -125,6 +125,101 @@ let parse_leading_zero_float () =
   check_parse "0.123" Fixtures.leading_zero_float_json
     Fixtures.leading_zero_float_value ()
 
+let check_decimal input ~coeff ~scale () =
+  match Json.from_string input with
+  | `Decimal d ->
+      Alcotest.(check string) (input ^ " coeff") coeff (Z.to_string d.coeff);
+      Alcotest.(check int) (input ^ " scale") scale d.scale;
+      Alcotest.(check (option string)) (input ^ " repr") (Some input) d.repr;
+      Alcotest.(check string)
+        (input ^ " printed") input (Json.Decimal.to_string d)
+  | _ ->
+      Alcotest.failf "%s did not parse as a decimal" input
+
+let decimal_cases =
+  [
+    ("1.5", "15", 1);
+    ("-1.5", "-15", 1);
+    ("1.50", "15", 1);
+    ("-1.500", "-15", 1);
+    ("0.0", "0", 0);
+    ("-0.0", "0", 0);
+    ("0.000", "0", 0);
+    ("0e5", "0", 0);
+    ("-0.0e-5", "0", 0);
+    ("100.0", "100", 0);
+    ("100.25", "10025", 2);
+    ("0.00100", "1", 3);
+    ("0.000000000000000000001", "1", 21);
+    ("1e2", "100", 0);
+    ("1E+2", "100", 0);
+    ("1.5e3", "1500", 0);
+    ("1.5e1", "15", 0);
+    ("1.25e1", "125", 1);
+    ("1.5e-3", "15", 4);
+    ("-2.5E-2", "-25", 3);
+    ("1.10e0", "11", 1);
+    ("123456789.123456789", "123456789123456789", 9);
+    ("1.23456789012345678", "123456789012345678", 17);
+    ("1.234567890123456789", "1234567890123456789", 18);
+    ("0.123456789012345678", "123456789012345678", 18);
+    ("0.1234567890123456789", "1234567890123456789", 19);
+    ("0.0123456789012345678", "123456789012345678", 19);
+    ("0.1234567890123456780", "123456789012345678", 18);
+    ("-1.23456789012345678", "-123456789012345678", 17);
+    ("-1.234567890123456789", "-1234567890123456789", 18);
+    ("99999999999999999.9", "999999999999999999", 1);
+    ("999999999999999999.9", "9999999999999999999", 1);
+    ("-99999999999999999.9", "-999999999999999999", 1);
+    ("100000000000000000.0", "100000000000000000", 0);
+    ("1000000000000000000.0", "1000000000000000000", 0);
+    ("1.5e400", "15" ^ String.make 399 '0', 0);
+    ("1e400", "1" ^ String.make 400 '0', 0);
+    ("1.5e-400", "15", 401);
+    ("0." ^ String.make 50 '0' ^ "1", "1", 51);
+    ("0." ^ String.make 50 '1', String.make 50 '1', 50);
+    ("-0." ^ String.make 100 '9', "-" ^ String.make 100 '9', 100);
+    ( "12345678901234567890.12345678901234567890",
+      "123456789012345678901234567890123456789",
+      20
+    );
+  ]
+
+let parse_decimal_edge_cases =
+  List.map
+    (fun (input, coeff, scale) ->
+      ( Printf.sprintf "decimal %s" input,
+        `Quick,
+        check_decimal input ~coeff ~scale
+      )
+    )
+    decimal_cases
+
+let parse_decimal_in_array () =
+  match Json.from_string "[1.5, -0.0, 2.25e1, 1.234567890123456789]" with
+  | `List [ `Decimal a; `Decimal b; `Decimal c; `Decimal d ] ->
+      Alcotest.(check (list string))
+        "reprs"
+        [ "1.5"; "-0.0"; "2.25e1"; "1.234567890123456789" ]
+        (List.map (fun (x : Json.decimal) -> Option.get x.repr) [ a; b; c; d ])
+  | _ ->
+      Alcotest.fail "expected an array of four decimals"
+
+let fail_decimal_without_fraction_digits () =
+  Alcotest.check_raises "dot without digits"
+    (Json.Json_error "Line 1, bytes 1-2:\nJunk after end of JSON value: '.'")
+    (parse "1.")
+
+let fail_decimal_without_exponent_digits () =
+  Alcotest.(check bool)
+    "exponent without digits is rejected" true
+    ( match Json.from_string "1.5e" with
+    | exception Json.Json_error _ ->
+        true
+    | _ ->
+        false
+    )
+
 let parse_empty_string () =
   check_parse "empty string" Fixtures.empty_string_json
     Fixtures.empty_string_value ()
@@ -355,6 +450,15 @@ let single_json =
     ("parse_exp_positive", `Quick, parse_exp_positive);
     ("parse_zero_point", `Quick, parse_zero_point);
     ("parse_leading_zero_float", `Quick, parse_leading_zero_float);
+    ("parse_decimal_in_array", `Quick, parse_decimal_in_array);
+    ( "fail_decimal_without_fraction_digits",
+      `Quick,
+      fail_decimal_without_fraction_digits
+    );
+    ( "fail_decimal_without_exponent_digits",
+      `Quick,
+      fail_decimal_without_exponent_digits
+    );
     (* Strings *)
     ("parse_empty_string", `Quick, parse_empty_string);
     ("parse_simple_string", `Quick, parse_simple_string);
@@ -405,3 +509,4 @@ let single_json =
     ("fail_missing_comma_array", `Quick, fail_missing_comma_array);
     ("fail_missing_comma_object", `Quick, fail_missing_comma_object);
   ]
+  @ parse_decimal_edge_cases
