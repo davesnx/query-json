@@ -219,9 +219,28 @@ rule read_json v = parse
   | eof           { custom_error "Unexpected end of input" v lexbuf }
   | _             { long_error "Invalid token" v lexbuf }
 
-(* String parsing *)
+(* String parsing.
+   The common escapes are matched here directly instead of dispatching to a
+   separate finish_escaped_char lex rule: each escape then costs one
+   lexer-engine call instead of two. An invalid or truncated escape still
+   falls through to the bare backslash rule below, unchanged, so error text
+   and byte offsets stay exactly as before. *)
 and finish_string v = parse
   | '"'           { Buffer.contents v.buf }
+  | '\\' ('"' | '\\' | '/' as c) { Buffer.add_char v.buf c; finish_string v lexbuf }
+  | "\\b"         { Buffer.add_char v.buf '\b'; finish_string v lexbuf }
+  | "\\f"         { Buffer.add_char v.buf '\012'; finish_string v lexbuf }
+  | "\\n"         { Buffer.add_char v.buf '\n'; finish_string v lexbuf }
+  | "\\r"         { Buffer.add_char v.buf '\r'; finish_string v lexbuf }
+  | "\\t"         { Buffer.add_char v.buf '\t'; finish_string v lexbuf }
+  | "\\u" (hex as a) (hex as b) (hex as c) (hex as d) {
+      let x = (hex a lsl 12) lor (hex b lsl 8) lor (hex c lsl 4) lor hex d in
+      (if x >= 0xD800 && x <= 0xDBFF then
+        finish_surrogate_pair v x lexbuf
+      else
+        Codec.utf8_of_code v.buf x);
+      finish_string v lexbuf
+    }
   | '\\'          { finish_escaped_char v lexbuf; finish_string v lexbuf }
   | [^ '"' '\\']+  { add_lexeme v.buf lexbuf; finish_string v lexbuf }
   | eof           { custom_error "Unexpected end of input" v lexbuf }
