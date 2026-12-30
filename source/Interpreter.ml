@@ -1598,19 +1598,27 @@ let sort ~ctx (json : Json.t) =
   | _ ->
       fail_invalid_type ~ctx "sort" json
 
+module Json_set = Hashtbl.Make (struct
+  type t = Json.t
+
+  let equal (a : t) (b : t) = a = b
+
+  let hash (v : t) = Hashtbl.hash v
+end)
+
 let unique ~ctx (json : Json.t) =
   match json with
   | `List l ->
-      let rec unique acc = function
-        | [] ->
-            List.rev acc
-        | x :: xs ->
-            if List.mem x acc then
-              unique acc xs
-            else
-              unique (x :: acc) xs
+      let seen = Json_set.create 64 in
+      let keep x =
+        if Json_set.mem seen x then
+          false
+        else (
+          Json_set.add seen x ();
+          true
+        )
       in
-      `List (unique [] l)
+      `List (List.filter keep l)
   | _ ->
       fail_invalid_type ~ctx "unique" json
 
@@ -2917,107 +2925,77 @@ and map_values ~ctx (expr : expression) (json : Json.t) =
 
 and sort_by ~ctx expr json =
   match json with
+  | `List ([] | [ _ ]) ->
+      yield json
   | `List l ->
-      let compare_by a b =
-        let res_a = collect ~ctx expr a in
-        let res_b = collect ~ctx expr b in
-        let rec compare_lists la lb =
-          match (la, lb) with
-          | [], [] ->
-              0
-          | [], _ ->
-              -1
-          | _, [] ->
-              1
-          | ha :: ta, hb :: tb ->
-              let c = Json.compare ha hb in
-              if c <> 0 then
-                c
-              else
-                compare_lists ta tb
-        in
-        compare_lists res_a res_b
+      let rec compare_lists la lb =
+        match (la, lb) with
+        | [], [] ->
+            0
+        | [], _ ->
+            -1
+        | _, [] ->
+            1
+        | ha :: ta, hb :: tb ->
+            let c = Json.compare ha hb in
+            if c <> 0 then
+              c
+            else
+              compare_lists ta tb
       in
-      let sorted = List.sort compare_by l in
-      yield (`List sorted)
+      let decorated = List.map (fun x -> (collect ~ctx expr x, x)) l in
+      let sorted =
+        List.stable_sort (fun (ka, _) (kb, _) -> compare_lists ka kb) decorated
+      in
+      yield (`List (List.map snd sorted))
   | _ ->
       fail_invalid_type ~ctx "sort_by" json
 
-and min_by ~ctx expr json =
+and extreme_by ~ctx ~name ~better expr json =
   match json with
   | `List [] ->
-      Runtime_error.empty_array "min_by"
-  | `List l ->
-      let compare_by a b =
-        let res_a = collect ~ctx expr a in
-        let res_b = collect ~ctx expr b in
-        match (res_a, res_b) with
-        | [ av ], [ bv ] ->
-            Json.compare av bv
+      Runtime_error.empty_array name
+  | `List [ x ] ->
+      yield x
+  | `List (hd :: tl) ->
+      let decorate x = (collect ~ctx expr x, x) in
+      let pick (acc_keys, acc) (keys, x) =
+        match (keys, acc_keys) with
+        | [ kx ], [ ka ] when better (Json.compare kx ka) ->
+            (keys, x)
         | _ ->
-            0
+            (acc_keys, acc)
       in
-      let min_elem =
-        List.fold_left
-          (fun acc x ->
-            if compare_by x acc < 0 then
-              x
-            else
-              acc
-          )
-          (List.hd l) (List.tl l)
+      let _, elem =
+        List.fold_left (fun acc x -> pick acc (decorate x)) (decorate hd) tl
       in
-      yield min_elem
+      yield elem
   | _ ->
-      fail_invalid_type ~ctx "min_by" json
+      fail_invalid_type ~ctx name json
+
+and min_by ~ctx expr json =
+  extreme_by ~ctx ~name:"min_by" ~better:(fun c -> c < 0) expr json
 
 and max_by ~ctx expr json =
-  match json with
-  | `List [] ->
-      Runtime_error.empty_array "max_by"
-  | `List l ->
-      let compare_by a b =
-        let res_a = collect ~ctx expr a in
-        let res_b = collect ~ctx expr b in
-        match (res_a, res_b) with
-        | [ av ], [ bv ] ->
-            Json.compare av bv
-        | _ ->
-            0
-      in
-      let max_elem =
-        List.fold_left
-          (fun acc x ->
-            if compare_by x acc > 0 then
-              x
-            else
-              acc
-          )
-          (List.hd l) (List.tl l)
-      in
-      yield max_elem
-  | _ ->
-      fail_invalid_type ~ctx "max_by" json
+  extreme_by ~ctx ~name:"max_by" ~better:(fun c -> c > 0) expr json
 
 and unique_by ~ctx expr json =
   match json with
   | `List l ->
-      let rec unique acc seen = function
-        | [] ->
-            List.rev acc
-        | x :: xs -> (
-            let keys = collect ~ctx expr x in
-            match keys with
-            | [ key ] ->
-                if List.mem key seen then
-                  unique acc seen xs
-                else
-                  unique (x :: acc) (key :: seen) xs
-            | _ ->
-                unique (x :: acc) seen xs
-          )
+      let seen = Json_set.create 64 in
+      let keep x =
+        match collect ~ctx expr x with
+        | [ key ] ->
+            if Json_set.mem seen key then
+              false
+            else (
+              Json_set.add seen key ();
+              true
+            )
+        | _ ->
+            true
       in
-      yield (`List (unique [] [] l))
+      yield (`List (List.filter keep l))
   | _ ->
       fail_invalid_type ~ctx "unique_by" json
 
